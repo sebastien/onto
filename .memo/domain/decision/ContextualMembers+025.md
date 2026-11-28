@@ -28,7 +28,7 @@ usual case; any population of type `C` in the view, joined through a common
 ancestor, whose facts' paths would not show how their context was bound.
 
 **Rationale**: the gap asked for a rule binding the context to an ancestor
-population of its type (adviceos-data `TODO_ONTO.md`); the nearest one is the
+population of its type (the integration project `TODO_ONTO.md`); the nearest one is the
 context the view's path is in.
 
 **Consequences**: a view reaches a contextual subject through its context: a

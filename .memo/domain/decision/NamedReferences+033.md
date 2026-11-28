@@ -14,7 +14,7 @@ date: 2026-11-27
 **Context**: named scopes give one source row several targets of one type
 (`Row -> Goal {name=Main}`, `{name=Short}`). A receiver accepting several of
 them was ambiguous, and choosing one was "not yet supported" (spec-04
-Instances). adviceos-data needs it to map a needs analysis's answers: one
+Instances). The integration project needs it to map a needs analysis's answers: one
 question row states several items and an answer to each, and each answer names
 its own item.
 
@@ -40,11 +40,11 @@ JavaScript.
 line says which one it means, as `{as=T}` says which type.
 
 **Approval**: the user approved implementing it, with lookups and target
-references, to clear adviceos-data's `TODO_ONTO.md` (2026-11-27); this entry
+references, to clear the integration project's `TODO_ONTO.md` (2026-11-27); this entry
 records the design.
 
 Related: [domain/decision:TypedCorrespondence+018] [domain/component:HexaIntegration] [domain/component:JsRuntime]
 
 Sources: `docs/specs/spec-04-mapping.md#instances`,
-`tests/T06-027-hexa-named-references.py`; adviceos-data `TODO_ONTO.md` at
-`4035dc3` ("Named-reference selection")
+`tests/T06-027-hexa-named-references.py`; the integration project `TODO_ONTO.md`
+ ("Named-reference selection")

@@ -14,7 +14,7 @@ code: DEC0023
 **Context**: a relation with `{context=R, subjectRole=..., objectRole=...}`
 names the association whose instances carry its links (spec-01), yet rooted
 views reached a link only through relation claims, and `through` only through
-association instances. adviceos-data states a client holding an asset as a
+association instances. The integration project states a client holding an asset as a
 link and a liability's holder as a `Finance/Holding`, so its views selected
 both.
 

@@ -11,7 +11,7 @@ code: DEC0027
 
 **Status**: accepted. **Date**: 2026-11-26.
 
-**Context**: a questionnaire (adviceos-data's needs analyses) states a
+**Context**: a questionnaire (the integration project's needs analyses) states a
 client's circumstances as at its date, and the same client answers again
 later. Bindings dated only existence claims, from a scope's `valid=`. `at`
 cannot carry the date, since a mapping's claims take its run time (spec-04).
@@ -34,7 +34,7 @@ ontology.
 dating values but not the existence of states, which leaves the jobs and
 incomes themselves undated; an interval open from the date, which states a
 start; a contextual facet per questionnaire (`EmploymentTenure
-{ctx=Engagement}`, applied first in adviceos-data), which dates only the facets
+{ctx=Engagement}`, applied first in the integration project), which dates only the facets
 declared so and needs the context bound in every view.
 
 **Rationale**: `valid` is when a fact holds, which is what a questionnaire's
@@ -53,5 +53,5 @@ Related: [domain/decision:ContextualMembers+025]
 Sources: `docs/specs/spec-02-observations.md#metadata`,
 `docs/specs/spec-04-mapping.md#bindings`, `tests/T02-002-observations-roundtrip.py`,
 `tests/T04-003-binding-parsing.py`, `tests/T06-001-hexa-binding-read.py`;
-adviceos-data `TODO_ONTO.md` ("what a needs analysis states holds as at its
+The integration project `TODO_ONTO.md` ("what a needs analysis states holds as at its
 date"); asked for by the user, 2026-11-26

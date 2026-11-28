@@ -11,7 +11,7 @@ date: 2026-11-27
 
 **Status**: accepted. **Date**: 2026-11-27.
 
-**Context**: adviceos-data keeps a practice's reference questions as target
+**Context**: the integration project keeps a practice's reference questions as target
 observations (`questions.obs`), apart from what the mappings produce. Mapping a
 needs analysis's answers needs each item to name its reference question.
 `ref(T, Key)` was compiled for generated reverses only: in a forward mapping,

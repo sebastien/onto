@@ -11,7 +11,7 @@ date: "2026-11-28"
 
 **Status**: accepted. **Date**: 2026-11-28.
 
-**Context**: adviceos-crm's prototype needs its client groups listed before
+**Context**: the consumer application's prototype needs its client groups listed before
 advisers sign in, from the CRM's `POST /group/list`, without store indexes
 (spec-09 "List views"). The endpoint matches a group's name in part, without
 case (`name`), sorts by one field (`sortBy`) in a direction (`reverse`), and
@@ -62,5 +62,5 @@ on the server.
 Related: [domain/decision:Sessions+028]
 
 Sources: `docs/specs/spec-09-sessions.md#list-reads`,
-`docs/specs/spec-09-sessions.md#key-queries`; adviceos-data
-`ref-advicelink-api-internal.json` (`Group.GroupFilter`)
+`docs/specs/spec-09-sessions.md#key-queries`; the integration project
+`[internal CRM OpenAPI description]` (`Group.GroupFilter`)

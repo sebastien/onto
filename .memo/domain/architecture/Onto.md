@@ -62,8 +62,8 @@ library implements them feature by feature.
 ## Related projects
 
 - hexa (`../hexa`): the shape-pipeline engine the integration compiles to.
-- adviceos-data: the main consumer; most features recorded from 2026-11-16
-  onwards were found mapping its CRM data to the AdviceOS ontology.
+- the integration project: the main consumer; most features recorded from 2026-11-16
+  onwards were found mapping its CRM data to the target ontology.
 - Read-only sources: the original reference implementation and a
   stock-exchange model used as domain inspiration. Examples stay generic.
 

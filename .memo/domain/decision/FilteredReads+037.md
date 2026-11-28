@@ -13,7 +13,7 @@ date: 2026-11-28
 
 **Context**: the rows of a population are those of the first read, in
 catalogue order, whose bindings state its link (spec-06 "Rooted retrieval",
-[domain/decision:ReadSelection+024]). Two adviceos-data views went wrong with
+[domain/decision:ReadSelection+024]). Two views in the integration project went wrong with
 the order:
 - **File notes.** A client's file notes (`client <- concerns where
   Type=FileNote`) and the meetings they took part in come from two lists,
@@ -50,5 +50,5 @@ only Python changed.
 Related: [domain/decision:ReadSelection+024] [domain/component:HexaIntegration]
 
 Sources: `docs/specs/spec-06-hexa.md#rooted-retrieval`,
-`tests/T06-029-hexa-filtered-reads.py`; adviceos-data `recorded.py`
+`tests/T06-029-hexa-filtered-reads.py`; the integration project `recorded.py`
 (`ClientComments`, `ClientMeetings`), decisions `DEC0024` and `DEC0027`

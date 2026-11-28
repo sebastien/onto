@@ -13,8 +13,8 @@ code: DEC0026
 
 **Context**: onto describes, exchanges and maps observations, but keeping them
 in an online system is left to hosts (spec-07 defers re-running against a host
-store). The AdviceOS application, built on adviceos-data, must store the facts
-only it holds beside the AdviceLink CRM: identity checks, questionnaire
+store). The consumer application, built on the integration project, must store the facts
+only it holds beside the source CRM: identity checks, questionnaire
 answers, attributes of CRM entities the CRM does not model. Its browser
 combines them with CRM reads made as the user. It must manage access,
 retention, redaction and erasure per client, and attribute every append and
@@ -42,7 +42,7 @@ read.
   authorization and erasure, the latter shaped by the source system. A key
   entity matches the unit people are authorized for and erased as.
 - **A server-side copy of CRM data.** Rejected by the application: the CRM must
-  log reads under the user, and AdviceOS keeps no copy of CRM data.
+  log reads under the user, and the consumer application keeps no copy of CRM data.
 - **`@partition` in ontology files.** Rejected in review: a partition is a
   storage view of what is stored and how, so it belongs in a file of its own,
   as a referential does.
@@ -72,7 +72,7 @@ read.
 - Tests follow `T08`, and the implementation is open work in `TODO.md`.
 
 **Approval**: reviewed and accepted by the user on 2026-11-26, in the session
-that drafted it for adviceos-crm. The review settled:
+that drafted it for the consumer application. The review settled:
 
 - store files rather than ontology files;
 - lifecycle at three levels, with:
@@ -84,12 +84,12 @@ that drafted it for adviceos-crm. The review settled:
 - an eventually consistent reference index for erasure;
 - a minimal index (`eq`, `in`, `exists`, `and`) for servers.
 
-**Amendment** (2026-11-28, accepted by the user in the adviceos-crm design
+**Amendment** (2026-11-28, accepted by the user in the consumer application design
 session): home links. A member that comes from another system may hang on a
 link that system holds, such as a CRM group membership's `Group`. The store
 cannot state that link, so every fact it holds about the member, such as
-AdviceOS's `CanActForGroup`, was refused as `home.unlinked`. A batch now
-carries such links in `links`:
+whether the member can act for the group, was refused as `home.unlinked`. A
+batch now carries such links in `links`:
 - the store accepts a link only on a slot it does not hold, and only where a
   population line of the kind follows it;
 - it uses the link to home the member, and records it in the log;
@@ -97,10 +97,10 @@ carries such links in `links`:
 
 Considered: records the store owns wrapping each such fact (a type per fact),
 and memberships as anchors (a partition per membership). Found by compiling
-AdviceOS's store against the AdviceLink mapping.
+the consumer application's store against the source CRM mapping.
 
 Related: [domain/component:Observations] [domain/component:JsRuntime]
 [domain/decision:RunSemantics+001] [domain/decision:ReferentialIdentities+002]
 
-Sources: `docs/specs/spec-08-store.md`, `docs/specs/spec-07-cli.md`,
-adviceos-crm `docs/spec/spec-001-design.md`
+Sources: `docs/specs/spec-08-store.md`, `docs/specs/spec-07-cli.md`, and the
+consumer application's design spec.

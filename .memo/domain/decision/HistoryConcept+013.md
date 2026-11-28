@@ -13,10 +13,10 @@ code: DEC0013
 `89c01d9`).
 
 **Context**: a status whose past values matter was declared by hand: one
-`X/StatusChange` concept per lifecycle (seven in the AdviceOS ontology), each
+`X/StatusChange` concept per lifecycle (seven in the target ontology), each
 with `1 Status T`, `OccurredDate Date`, `Reason Text` and a
 `X -hasChange-> X/StatusChange 1:*` relation. This was open decision 3 of the
-AdviceOS review.
+the consumer application review.
 
 **Decision**: the attribute flag `{history}` generates, for `Owner.Attr`, the
 concept `Owner/AttrChange` (fields `1 Attr`, `OccurredDate Date`,

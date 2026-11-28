@@ -12,7 +12,7 @@ code: DEC0017
 **Status**: accepted (written into spec-06). **Date**: 2026-11-17; index steps
 before `[*]` on 2026-11-18.
 
-**Context**: the AdviceLink CRM API returns related rows as two-element arrays
+**Context**: the source CRM API returns related rows as two-element arrays
 (`[member, client]`); without index steps, neither half could be bound. hexa
 selectors have no index access, by design (hexa spec-004).
 

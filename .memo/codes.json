@@ -1,7 +1,7 @@
 {
   "series": {
     "DEC": {
-      "next": 39,
+      "next": 44,
       "reservations": {
         "1": {
           "identity": "onto:decision:run-semantics",
@@ -131,8 +131,28 @@
           "identity": "onto:decision:list-reads",
           "state": "assigned"
         },
+        "39": {
+          "identity": "onto:decision:predicate-reversal",
+          "state": "assigned"
+        },
         "4": {
           "identity": "onto:decision:identity-log-order",
+          "state": "assigned"
+        },
+        "40": {
+          "identity": "onto:decision:range-filters",
+          "state": "assigned"
+        },
+        "41": {
+          "identity": "onto:decision:related-row-filters",
+          "state": "assigned"
+        },
+        "42": {
+          "identity": "onto:decision:list-read-keys",
+          "state": "assigned"
+        },
+        "43": {
+          "identity": "onto:decision:conditional-line-filters",
           "state": "assigned"
         },
         "5": {

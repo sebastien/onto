@@ -13,9 +13,9 @@ code: DEC0022
 
 **Context**: in spec-05, `key=A,B` is a primary key `A` with an alternate key
 `B`; no policy derives a handle from several attributes together, and spec-06
-lists composite keys as deferred. adviceos-data needs one for numbers unique
+lists composite keys as deferred. The integration project needs one for numbers unique
 only within a scope: a company number within its country's register, a policy
-or loan number within its provider (`AdviceOSIds`).
+or loan number within its provider (a provider-scoped identifier vocabulary).
 
 **Proposal**: not designed yet. A key read through a reference (the provider)
 also meets `Mapping.KeyReference`, so the design must say how a referenced

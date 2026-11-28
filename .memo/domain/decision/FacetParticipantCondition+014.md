@@ -10,7 +10,7 @@ code: DEC0014
 # Facets limited by a participant's type
 
 **Status**: proposed (not decided). **Date**: 2026-11-16 (modeling gap 6,
-found applying the modeling rules to the AdviceOS ontology).
+found applying the modeling rules to the target ontology).
 
 **Context**: a facet applies to every instance of its subject:
 `Property/Ownership of Finance/Holding` applies to any holding, and

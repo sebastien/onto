@@ -13,17 +13,17 @@ code: DEC0028
 
 **Context**: an application built on onto reads several systems of record: a
 CRM through bindings and a mapping, and its own observation store (spec-08)
-for the facts only it holds. AdviceOS, on adviceos-data, reads the AdviceLink
-CRM as the user from the browser and keeps no copy of CRM data. Its pages
-therefore need, client-side:
+for the facts only it holds. The consumer application uses the integration
+project to read the source CRM as the user from the browser and keeps no
+copy of CRM data. Its pages therefore need, client-side:
 - one view over both;
 - for each fact, which system holds it;
 - lists filtered on facts either system holds;
 - refreshes when either changes;
 - changes routed to the right system.
 
-adviceos-crm `docs/spec/spec-001-design.md` asks for these as D1 (authority)
-and D3 (sessions over several sources).
+The consumer application's design spec asks for these as D1 (authority) and
+D3 (sessions over several sources).
 
 **Decision**: the sessions of `docs/specs/spec-09-sessions.md`.
 
@@ -48,9 +48,9 @@ and D3 (sessions over several sources).
   partition. System-held slots stay read-only until operations are specified.
 
 **Alternatives**:
-- **Holders per type** (spec-08 as accepted): AdviceOS-only instances of a
+- **Holders per type** (spec-08 as accepted): application-owned instances of a
   type the CRM maps, such as a dependant or a prospect recorded only in
-  AdviceOS, could never hold their own names.
+  the consumer application, could never hold their own names.
 - **Holders by declaration only:** every slot of a large ontology would need a
   line; deriving holders from the `@system` mappings keeps the store file
   short.
@@ -66,7 +66,7 @@ and D3 (sessions over several sources).
 
 **Rationale**:
 - Holders follow what each system's mapping actually fills, so the CRM stays
-  authoritative for its data while AdviceOS-only instances hold all their own
+  authoritative for its data while application-owned instances hold all their own
   slots.
 - Sessions reuse rooted retrieval, the store's protocol and reversal; the new
   machinery is store reads, list reads and notices.
@@ -80,8 +80,8 @@ and D3 (sessions over several sources).
   - spec-08: held slots by origin, `@system` scopes, `origin.unknown` and
     population pages.
 - The implementation is open work in `TODO.md`.
-- The JavaScript runtime gains `Session`, which adviceos-data's own session
-  (`src/js/adviceos/views.js`) can then use.
+- The JavaScript runtime gains `Session`, which the integration project's own session
+  (`views.js`) can then use.
 - Tests follow `T09`.
 
 **Review answers** (2026-11-26):
@@ -95,13 +95,11 @@ and D3 (sessions over several sources).
   selections, the most recently added first.
 
 **Approval**: accepted by the user on 2026-11-27, after the review above, in
-the adviceos-crm design session.
+the consumer application design session.
 
 Related: [domain/decision:ObservationStore+026]
 [domain/decision:ReadSelection+024] [domain/decision:ReferentialIdentities+002]
 [domain/component:JsRuntime] [domain/component:HexaIntegration]
 
-Sources: `docs/specs/spec-09-sessions.md`, adviceos-crm
+Sources: `docs/specs/spec-09-sessions.md`, the consumer application
 `docs/spec/spec-001-design.md`
-
-

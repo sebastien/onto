@@ -76,6 +76,10 @@ identities (spec-05) and operations (spec-10).
     (spec-08), the `history` role in spec-06's catalogue, and `history` in
     sessions, in Python and JavaScript; after the AdviceOS read path's first
     milestone (`domain/decision:FactHistory+036`).
+13. **List view filters and keys** (spec-09 "List views"), proposed for
+    adviceos-crm's lists: list reads that provide keys
+    (`domain/decision:ListReadKeys+042`), and conditional lines beyond a map's
+    own attribute (`domain/decision:ConditionalLineFilters+043`).
 
 ## Modeling gaps
 

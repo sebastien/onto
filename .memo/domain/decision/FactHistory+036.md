@@ -11,19 +11,18 @@ date: 2026-11-28
 
 **Status**: accepted. **Date**: 2026-11-28.
 
-**Context**: the AdviceOS UX prototype (claude.ai artifact
-`9ovFfefAsBDmZJyDfh4L1P`, version of 2026-11-07) shows:
-- on each record, who last changed it and when ("Updated 21 Jul 2026 by Mere
-  Tipoki"), and the oldest such date on a page;
+**Context**: the consumer application's UX prototype shows:
+- on each record, who last changed it and when, and the oldest such date on a
+  page;
 - a list of changes, each with the values before and after, who made it, and
   its source.
 
-AdviceOS keeps no copy of CRM data, so these come from each fact's holder:
+The consumer application keeps no copy of CRM data, so these come from each fact's holder:
 - the store stamps each statement with `recorded` and `principal`, and its log
   keeps superseded claims (spec-08);
-- the AdviceLink CRM's audit log records each update with its actor and the
+- the source CRM's audit log records each update with its actor and the
   record's JSON before and after (`DomainedEvent.updateEvent`). A new CRM read
-  returns them as the user (adviceos-crm `docs/spec/spec-001-design.md`, C12).
+  returns them as the user (the consumer application `docs/spec/spec-001-design.md`, C12).
 
 **Decision**: histories, in `docs/specs/spec-09-sessions.md` (History).
 
@@ -49,7 +48,7 @@ AdviceOS keeps no copy of CRM data, so these come from each fact's holder:
   record, though few pages show it.
 - **Observation metadata from bindings (`at`, `by`):** mappings rewrite both
   (spec-04 Claims and metadata), and a CRM record read names no author.
-- **Field-level changes from the CRM:** the CRM would have to know AdviceOS's
+- **Field-level changes from the CRM:** the CRM would have to know the consumer application's
   slots. Comparing mapped rows keeps the mapping the only translation.
 - **`updated_at` and `updated_by` columns in the CRM:** they give the latest
   change only, and the database does not know the application's user.
@@ -65,17 +64,17 @@ AdviceOS keeps no copy of CRM data, so these come from each fact's holder:
   both written with this decision.
 - spec-06's catalogue gains the `history` role with the implementation.
 - The implementation is open work in `TODO.md`, after the read path's first
-  milestone (adviceos-crm `docs/plan/plan-001-read-path.md`).
+  milestone (the consumer application `docs/plan/plan-001-read-path.md`).
 - `{history}` ([domain/decision:HistoryConcept+013]) is unrelated: it models a
   domain's own changes as facts.
 - Deferred: histories of list views, and reasons for changes beyond `src` and
   `ctx`.
 
-**Approval**: accepted by the user on 2026-11-28, in the adviceos-crm design
+**Approval**: accepted by the user on 2026-11-28, in the consumer application design
 session, after the review of the UX prototype.
 
 Related: [domain/decision:Sessions+028] [domain/decision:ObservationStore+026]
 [domain/decision:HistoryConcept+013]
 
 Sources: `docs/specs/spec-09-sessions.md`, `docs/specs/spec-08-store.md`,
-adviceos-crm `docs/spec/spec-001-design.md`
+The consumer application `docs/spec/spec-001-design.md`

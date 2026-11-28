@@ -14,8 +14,8 @@ date: 2026-11-27
 **Context**: sessions (spec-09) read a system of record and route changes to
 each slot's holder, but left writing system-held slots to a later proposal.
 - **Operations.** Onto had no representation of a system's operations
-  (adviceos-data `TODO_ONTO.md`, "Operations").
-- **Reversal.** It lost most of the AdviceLink to AdviceOS mapping: 600 lossy
+  (the integration project `TODO_ONTO.md`, "Operations").
+- **Reversal.** It lost most of the source-to-target mapping: 600 lossy
   lines.
   - 368 come from scope conditions such as `{when=Deleted:false}`
     (`mapping/reversal.py`, condition).
@@ -23,8 +23,8 @@ each slot's holder, but left writing system-held slots to a later proposal.
     refused outright.
 - **JavaScript.** The runtime could not write.
 
-adviceos-crm `docs/spec/spec-001-design.md` asks for these as D4 to D7. The
-AdviceLink CRM's updates are full-record, guarded by record versions (its own
+The consumer application's design spec asks for these as D4 to D7. The
+source CRM's updates are full-record, guarded by record versions (its own
 spec, C3).
 
 **Decision**: the operations of `docs/specs/spec-10-operations.md`.
@@ -52,7 +52,7 @@ spec, C3).
   conformance against Python.
 
 **Alternatives**:
-- **Partial updates of changed fields only.** Rejected for the AdviceLink CRM,
+- **Partial updates of changed fields only.** Rejected for the source CRM,
   which keeps full-record updates guarded by versions. Body bindings still
   allow narrow endpoints, whose bodies write only the changed slots and need
   no read.
@@ -89,7 +89,7 @@ spec, C3).
   - spec-09: writability by operations, and `was` with its routes and results.
 - The implementation is open work in `TODO.md`.
 - Tests follow `T10`.
-- adviceos-data drafts operations from its projection's `write`, `key` and
+- the integration project drafts operations from its projection's `write`, `key` and
   `arg` rows.
 
 **Review answers** (2026-11-27):
@@ -104,13 +104,12 @@ spec, C3).
 - **Confirming reads** after every write are accepted.
 
 **Approval**: accepted by the user on 2026-11-27, after the review above, in
-the adviceos-crm design session.
+the consumer application design session.
 
 Related: [domain/decision:Sessions+028] [domain/decision:ObservationStore+026]
 [domain/decision:RunSemantics+001] [domain/component:HexaIntegration]
 [domain/component:JsRuntime]
 
 Sources: `docs/specs/spec-10-operations.md`, `src/py/onto/mapping/reversal.py`,
-adviceos-crm `docs/spec/spec-001-design.md`
-
+The consumer application `docs/spec/spec-001-design.md`
 

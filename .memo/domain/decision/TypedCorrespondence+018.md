@@ -11,7 +11,7 @@ code: DEC0018
 
 **Status**: accepted (approved by the user). **Date**: 2026-11-17.
 
-**Context**: mapping the AdviceLink CRM to AdviceOS, a client row is both a
+**Context**: mapping the source CRM to the consumer application, a client row is both a
 `Society/Person` and a `Client/Relationship`, but spec-04 made any reference to
 a source type with several `->` lines an error.
 

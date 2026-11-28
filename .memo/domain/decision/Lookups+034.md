@@ -13,7 +13,7 @@ date: 2026-11-27
 
 **Context**: a needs analysis lists each client's personal details and, apart,
 each client's address with the time lived there. Both rows name the client and
-the analysis; neither names the other. adviceos-data's residence comes from the
+the analysis; neither names the other. The integration project's residence comes from the
 personal-details row (its living situation), and needed the address row's
 address and time there. A mapping path follows references only, and a source
 ontology faithful to the API has no reference between the rows.
@@ -61,5 +61,5 @@ Related: [domain/decision:ReadSelection+024] [domain/component:HexaIntegration] 
 
 Sources: `docs/specs/spec-04-mapping.md#lookups`,
 `docs/specs/spec-06-hexa.md#rooted-retrieval`, `tests/T06-028-hexa-lookups.py`;
-adviceos-data `TODO_ONTO.md` at `4035dc3` ("The time at an address waits on
+The integration project `TODO_ONTO.md` ("The time at an address waits on
 how an address row is tied to the client's residence")

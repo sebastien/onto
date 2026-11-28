@@ -15,8 +15,8 @@ code: DEC0021
 deduplicated within the run. The host's optional
 `check(step, value, response)` verifies a response: that it is the record
 asked for, the rows the view admits, the collections and keys it shows empty.
-adviceos-data implements the same checks twice, in Python (`recorded.py`) and
-JavaScript (`advicelink.js`); its recorded next step was to move its catalogue
+The integration project implements the same checks twice, in Python (`recorded.py`) and
+JavaScript (the JavaScript host adapter); its recorded next step was to move its catalogue
 to request templates and its checks to `check`.
 
 **Proposal**: declare the common checks (the record is the one asked for,

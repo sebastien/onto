@@ -13,7 +13,7 @@ code: DEC0029
 
 **Context**: rooted retrieval discovers keys through reads (`provides`), and a
 discovered key needed one provider in the whole catalogue reachable from a seed.
-adviceos-data needed a second way to discover needs analyses, a client's list
+The integration project needed a second way to discover needs analyses, a client's list
 of them, for a client's history: the diary note, which reaches a mortgage's
 clients, would then have found analyses both as the mortgage's own and as every
 analysis of its clients, and the planner rejected the catalogue. Every link
@@ -60,6 +60,6 @@ Related: [domain/decision:ReadSelection+024], [domain/decision:ContextLinks+023]
 
 Sources: `docs/specs/spec-01-ontology.md#binary-shorthand`,
 `docs/specs/spec-06-hexa.md#rooted-retrieval`, `tests/T01-001-ontology-parsing.py`,
-`tests/T06-025-hexa-part-links.py`; adviceos-data `TODO_ONTO.md` ("A client's
+`tests/T06-025-hexa-part-links.py`; the integration project `TODO_ONTO.md` ("A client's
 history"); proposed by the user ("some relations should be keys", composition
 as an arm to a body), 2026-11-26
