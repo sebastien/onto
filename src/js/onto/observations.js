@@ -283,16 +283,22 @@ export function reconcileObservations(model, observations, mode = "lenient") {
 		}
 	}
 	const claims = [...slots.values()].flat();
+	const earlierBySlot = new Map();
 	const conflicted = new Set();
-	claims.forEach((left, index) => {
-		if (multi(left, registry)) return;
-		for (let other = index + 1; other < claims.length; other++) {
-			const right = claims[other];
-			if (Object.hasOwn(left, "rel") !== Object.hasOwn(right, "rel") || claimSlot(left) !== claimSlot(right)) continue;
+	claims.forEach((right, index) => {
+		// A named relation and an existence claim can have the same handle without being comparable.
+		const key = (Object.hasOwn(right, "rel") ? "relation:" : "") + claimSlot(right);
+		const earlier = earlierBySlot.get(key) ?? [];
+		for (const other of earlier) {
+			const left = claims[other];
 			if (token(left) !== token(right) && meaning(left, registry) !== meaning(right, registry) && overlaps(left, right)) {
 				conflicted.add(index);
 				conflicted.add(other);
 			}
+		}
+		if (!multi(right, registry)) {
+			earlier.push(index);
+			earlierBySlot.set(key, earlier);
 		}
 	});
 	const marked = claims.map((claim, index) => conflicted.has(index) ? { ...claim, conflict: true } : claim);
