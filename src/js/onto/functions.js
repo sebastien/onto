@@ -55,7 +55,7 @@ function roundHalfEven(numerator, denominator) {
 	return negative ? -quotient : quotient;
 }
 
-function divide(left, right) {
+function divide(left, right, exact) {
 	if (right.coefficient === 0n) throw new Error("Division by zero");
 	// value = (a × 10^ea) / (b × 10^eb) = p/q × 10^(ea - eb)
 	let p = signed(left), q = signed(right), shift = left.exponent - right.exponent;
@@ -74,6 +74,7 @@ function divide(left, right) {
 		while (exponent < shift && coefficient % 10n === 0n) { coefficient /= 10n; exponent++; }
 		return make(coefficient, exponent);
 	}
+	if (exact) throw new Error("Inexact decimal quotient");
 	// Inexact: 16 significant digits, rounded half to even.
 	const magnitude = (p < 0n ? -p : p) * 10n ** 40n / q;
 	const adjusted = digits(magnitude) - 41 + shift;
@@ -83,10 +84,10 @@ function divide(left, right) {
 }
 
 /** Decimal arithmetic on string arguments; inexact division rounds to 16 significant digits. */
-export function arithmetic(name, args) {
+export function arithmetic(name, args, { exact = false } = {}) {
 	const values = args.map(numeric);
 	let result;
-	if (name === "divide") result = divide(values[0], values[1]);
+	if (name === "divide") result = divide(values[0], values[1], exact);
 	else if (name === "subtract") {
 		const [a, b, exponent] = align(values[0], values[1]);
 		result = make(a - b, exponent);

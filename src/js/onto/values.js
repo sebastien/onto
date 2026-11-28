@@ -143,10 +143,16 @@ export function canonicalNumber(text) {
 	if (!match || !/[0-9]/.test(match[2])) throw new Error(`Invalid decimal '${text}'`);
 	const [, sign, mantissa, exponent] = match;
 	const [rawWhole, rawFraction = ""] = mantissa.split(".");
+	const scale = BigInt(exponent ?? 0);
+	const places = scale - BigInt(rawFraction.length);
+	const digits = (rawWhole + rawFraction).replace(/^0+/, "").length;
+	// As decimal.Decimal: the stored and adjusted exponents must be representable.
+	if (places < -1999999999999999997n || places + BigInt(Math.max(digits - 1, 0)) > 999999999999999999n)
+		throw new Error(`Decimal exponent is outside the supported range: '${text}'`);
 	const whole = rawWhole.replace(/^0+/, "") || "0", fraction = rawFraction.replace(/0+$/, "");
 	if (whole === "0" && !fraction) return "0";
 	const value = (sign === "-" ? "-" : "") + whole + (fraction ? "." + fraction : "");
-	return value + (exponent && Number(exponent) ? "e" + Number(exponent) : "");
+	return value + (scale ? "e" + scale : "");
 }
 
 /** Sign, coefficient digits and exponent of a canonical or plain decimal spelling. */

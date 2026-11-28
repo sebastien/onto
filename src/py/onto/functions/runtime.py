@@ -46,14 +46,15 @@ def numeric(value: Any) -> Decimal:
 	return Decimal(canonicalNumber(value))
 
 
-def arithmetic(name: str, args: list[Any]) -> str:
+def arithmetic(name: str, args: list[Any], *, exact: bool = False) -> str:
 	values = [numeric(value) for value in args]
-	exact = True
+	terminates = True
 	if name == "divide":
 		if not values[1]:
 			raise ValueError("Division by zero")
 		# A reduced fraction terminates in base ten exactly when its denominator has only factors 2 and 5.
-		ratio = Fraction(values[0]) / Fraction(values[1])
+		left, right = (value.as_tuple() for value in values)
+		ratio = Fraction(int(Decimal((left.sign, left.digits, 0))), int(Decimal((right.sign, right.digits, 0))))
 		denominator, twos, fives = ratio.denominator, 0, 0
 		while denominator % 2 == 0:
 			denominator //= 2
@@ -62,7 +63,9 @@ def arithmetic(name: str, args: list[Any]) -> str:
 			denominator //= 5
 			fives += 1
 		precision = len(Decimal(ratio.numerator).as_tuple().digits) + max(twos, fives) + 1 if denominator == 1 else 16
-		exact = denominator == 1
+		terminates = denominator == 1
+		if exact and not terminates:
+			raise ValueError("Inexact decimal quotient")
 	elif name == "multiply":
 		precision = sum(len(value.as_tuple().digits) for value in values) + 1
 	else:
@@ -70,7 +73,7 @@ def arithmetic(name: str, args: list[Any]) -> str:
 		precision = max(value.adjusted() for value in values) - min(value.as_tuple().exponent for value in values) + len(str(len(values))) + 2
 	context = Context(prec=max(1, precision), rounding=ROUND_HALF_EVEN, Emin=MIN_EMIN, Emax=MAX_EMAX)
 	# Outside Decimal's representable range, report a gap instead of silently underflowing to zero.
-	context.traps[Inexact] = exact
+	context.traps[Inexact] = terminates
 	context.traps[Underflow] = True
 	with localcontext(context):
 		if name == "divide":
