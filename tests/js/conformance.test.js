@@ -52,6 +52,7 @@ function access(calls) {
 	const digest = value => createHash("sha256").update(pyJson(value, { ascii: false })).digest("hex");
 	const hooks = {
 		rootHandle: (input, value, target) => answer("rootHandle", [input.key, value, target]),
+		rootValue: (input, handle) => answer("rootValue", [input.key, handle]),
 		describe: (step, value) => answer("describe", [step, value]),
 		discover: (state, provides) => answer("discover", [provides?.key ?? null, digest(state)]),
 		check: (step, value, response) => answer("check", [step, value, digest(response)]),

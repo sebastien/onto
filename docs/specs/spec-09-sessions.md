@@ -354,7 +354,7 @@ has:
 
   | Kind | Declares |
   | --- | --- |
-  | Filter | A source attribute of the row type and an operator: `eq`, `in`, `exists`, or `contains` for text the system matches in part, as it does (DEC0038) |
+  | Filter | A source attribute of the row type (or a related type named by `of`) and an operator: `eq`, `in`, `exists`, `contains` for text the system matches in part, or `gt`, `gte`, `lt`, `lte` for dates, date-times and numbers |
   | Keys | The row type's key, to `include` or to `exclude`, with a maximum set size |
   | Sort | The source attributes the endpoint sorts by, and their spellings, with the one it sorts by, ascending, when a query gives none, for an endpoint that requires a sort (DEC0038) |
   | Direction | The values the endpoint takes for an ascending and a descending sort (DEC0038) |
@@ -363,6 +363,19 @@ has:
 
 - **Total.** `total`, optional: where the response gives the number of
   matching rows.
+- **Filter spelling.** `ListFilter` may give a JSON `spelling` for its
+  `{value}`, such as `{"mode": "MoreThan", "value": "{value}"}`. The request
+  template takes the spelled parameter as a whole. With no value, that
+  whole part is omitted or null, according to `absent`. A filter may
+  override the read's `absent` for its own whole placeholder, for example
+  to use an endpoint's default while other parameters are sent as null.
+  A filter can also place two bounds in one request member using two separate parameters,
+  such as `{"from": "{from}", "until": "{until}"}`.
+- **Related rows.** `ListFilter("Status", "in", of="Deal")` tests an
+  attribute of another type the list read binds beside its rows. The
+  endpoint keeps a row when one of those related rows satisfies all its
+  filters on that type. A filter on a source reference takes the
+  referenced type's key.
 
 ```python
 lists = {"contacts": ListRead("Crm/Contact", [contactRows],
@@ -380,7 +393,10 @@ fields:
 
 - **`filter`.** The index filters of spec-08 (`eq`, `in`, `exists`, `and`),
   plus `not` around predicates on store-held fields, and `contains` on a
-  system-held field whose list read filter takes it.
+  system-held field whose list read filter takes it. `gt`, `gte`, `lt` and
+  `lte` test bounds on system-held dates, date-times, `Integer`, `Number`,
+  `Amount`, `Percent` and numeric `Duration`. Two bounds can be combined
+  with `and`. A field without a value satisfies no bound.
 - **`search`.** A text the list read's search parameter takes, matched as the
   system matches it, not a predicate on a field.
 - **`sort`.** Fields with their directions (`asc` or `desc`). A list read takes
@@ -397,18 +413,84 @@ are the parameter's source type:
 
 | Part | Compiled to |
 | --- | --- |
-| A predicate on a system-held field | The list read's filter on the source attribute its mapping line reads, with the value reversed through the line (spec-04 Reversal). A line that does not reverse, or a missing filter, leaves the field unfilterable |
+| A predicate on a system-held field | The list read's filter on the source attribute its mapping line reads, with the value reversed through the line (spec-04 Reversal), or through a value map to its source values (Source values, below). A line that does neither, or a missing filter, leaves the field unfilterable |
 | A predicate on a store-held field | A query of an index of the kind anchored at the root population, whose columns include the field. The matching anchors' keys fill the list read's `include` parameter, or `exclude` under `not`. Anchors of another origin are dropped, since they are no rows of that system |
 | `sort` | The list read's sort parameter, on a field whose line reads the attribute unchanged: a value map's line does not sort, since the system orders its own values. Sorting by store-held fields is deferred |
 | `page` | The list read's page parameters, within the view's limits ([Limits and pages](#limits-and-pages)) |
 
+- **Bounds.** A range bound uses the field's spec-02 observations encoding:
+  an ISO date or date-time, or a decimal string. Only a plain path that
+  preserves the order can be reversed for a range. When the mapping
+  converts a fixed `scale` or `unit`, the query uses the inverse factor;
+  the result must be an exact decimal in the source type. Currency and
+  period are not converted. A function, value map or literal does not
+  reverse a bound. An invalid or inexact bound fails with
+  `Session.Unfilterable`.
+
+- **Related populations.** A system-held predicate may name a projected
+  field of a related population when the list read supplies the whole path
+  to it, without a `where` test on that path. Predicates on one such
+  population must match the same instance. The catalogue must declare
+  filters for the source type that supplies the fields; an alternative
+  projection of the list row itself uses that row's filters. A filter
+  cannot select a particular path when the same related source type
+  supplies distinct populations along different paths.
+- **References.** A projected link backed by a source reference takes
+  `eq: {"ref": "handle"}`, `in` with a list of references, or `exists: true`.
+  The host reverses handles to source keys. An unrecognised handle is
+  dropped from `in`; if no keys remain, or an `eq` handle has no source key,
+  the result is an empty page without a request.
+
+- **Source values.** A filter needs only the source values that give a
+  target value, not a line that reverses: a field filled through a value map
+  filters even when the map is not one-to-one (DEC0039).
+  - The field's lines are those of the supplying scopes that fill it: at most
+    one line reading a source attribute, unchanged or through a single-valued
+    `@map`, and literal lines (`Status <- "Ended"`). Every `when` among them
+    tests that attribute for listed values, or, without a reading line, the
+    one attribute the literal lines test; otherwise the field does not filter.
+  - A source value a line's condition lists gives that line's value; any other
+    gives the value of the line without a condition, if any: the literal, the
+    map's value, or the value unchanged. A target value's **source values** are
+    those giving it, in the map's order, or the attribute's vocabulary's, and
+    then the conditions'. An unchanged value or a literal without a condition
+    needs the attribute's closed vocabulary to list them; otherwise the field
+    does not filter. A line reading the attribute unchanged, alone and without
+    a condition, filters by the query's values themselves.
+  - A query's `in` is the list read's `in` of all its values' source values.
+    Its `eq` is the list read's `eq` of a value's one source value, or, when
+    some target value has several, the list read's `in` of them; a list read
+    without `in` then filters only by the values that have one.
+  - A target value without source values fails the query,
+    `Session.Unfilterable`. Such a field takes `eq` and `in` only, and does
+    not sort.
+
+  ```onto
+  @map PolicyState Status -> Policy/Status
+    Submitted broader Proposed
+    AwaitingCommission broader InForce
+    InForce exact InForce
+
+  Policy -> Policy
+    Status <- PolicyState(Status) {when=Status:Submitted|AwaitingCommission|InForce}
+    Status <- "Ended" {when=Status:MovedAgency}
+  ```
+
+  `{"field": "Policy.Status", "eq": "InForce"}` filters by
+  `["AwaitingCommission", "InForce"]`, and `"eq": "Ended"` by
+  `["MovedAgency"]`.
+
 - **What pages may offer.** A plan reports which fields a view's queries can
   filter and sort by. The bundle carries the same, compiled by Python: per
   list view, its list read, each filterable field's parameter, operators and
-  reversed values, each sortable field's spelling, and the direction and page
-  parameters (DEC0038), so that runtimes compile queries alike.
+  reversed values (a target value's source value, or a list of its source
+  values when one stands for several), a bound's type and any inverse
+  conversion factor, related source types and populations, the source key
+  of a reference, each sortable field's spelling, and the direction and
+  page parameters, so that runtimes compile queries alike.
 - **Refusals.** A predicate or sort on a field the view's queries cannot use
-  fails the query, `Session.Unfilterable` or `Session.Unsortable`.
+  fails the query, `Session.Unfilterable` or `Session.Unsortable`. Filling
+  the same request parameter more than once is `Session.Unfilterable`.
 - **One index.** The store predicates of one query use one index.
 - **Size.** An index answer larger than the keys parameter's limit fails the
   query, `Session.KeySetTooLarge`.
@@ -524,7 +606,7 @@ On a notice, a session drops the outputs of the reads it concerns:
 | Read | Dropped when |
 | --- | --- |
 | A system read | Its input is one of the records, or the instances it bound include one |
-| A list read | Its row type is a record's type, since a row may enter or leave the list; or its key query used an index of a noticed partition's kind |
+| A list read | Its row type or a related type tested by its query is a record's type, since a row may enter or leave the list; or its key query used an index of a noticed partition's kind |
 | A store read | It read a noticed partition |
 
 It then reruns the retrievals and lists that used them. Requests it did not
@@ -666,8 +748,10 @@ A page's retrieval makes no history reads; histories are read on request.
     `append`. A refusal is a store error; any other failure is an append
     without an answer. Journaling them as hexa effects is deferred.
 - **Host adapter.** `rootHandle` may answer `null` when a root's handle is
-  known only after reading. A new `noticeRecords(notice)` translates the
-  host's notices into source records.
+  known only after reading. For reference filters, `rootValue(input, handle)`
+  reverses a handle to that source key, or answers `null` for another source
+  type or origin. A new `noticeRecords(notice)` translates the host's
+  notices into source records.
 - **Python.** Python is the reference for planning, holders and the
   compilation of key queries. The JavaScript runtime runs plans and sessions,
   and conformance tests check it against Python, as spec-06 describes.
@@ -701,6 +785,15 @@ Sessions rely on these parts of other specs:
     root's handle.
 - **List views.**
   - Filters on system-held fields reach the list read reversed.
+  - A target value of a value map that is not one-to-one filters by all its
+    source values, with a literal line's value among them.
+  - A value passing unchanged beside literal lines filters through the
+    attribute's closed vocabulary, never unchanged; open text does not filter.
+  - Bounds reach the list read in its encoding. A converted bound is exact;
+    an inexact conversion or a bound of the wrong type is refused.
+  - A related predicate reaches the list read only when it tests the rows
+    that supply the population. A link sends the referenced source key;
+    an unknown key cannot become an unfiltered read.
   - `not` over store-held fields becomes an exclusion.
   - Index answers never reach the client.
   - Too large a key set fails.
@@ -731,8 +824,9 @@ Sessions rely on these parts of other specs:
 
 ## Deferred
 
-1. **Sorting by store-held fields**, store predicates across several indexes
-   in one query, and a common order for populations several systems supply.
+1. **Sorting and range filters on store-held fields**, store predicates
+   across several indexes in one query, and a common order for populations
+   several systems supply.
 2. **Precedence** between two systems filling one slot.
 3. **Evidence:** claims a store keeps on slots a system holds (spec-08
    Deferred), reported as off-authority.
@@ -740,3 +834,5 @@ Sessions rely on these parts of other specs:
 5. **Offline sessions:** a session keeps pending changes in memory only.
 6. **More history:** histories of list views, and reasons for a change beyond
    its `src` and `ctx`, such as the call that prompted it.
+7. **Notice-driven rereads** in the current runtimes, including invalidation
+   when a record of a related type changes.

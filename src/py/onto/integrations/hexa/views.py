@@ -11,7 +11,8 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
+from fractions import Fraction
 from functools import cached_property
 from hashlib import sha256
 import inspect
@@ -24,19 +25,23 @@ from hexa.core import REGISTRY, member
 from hexa.runtime import run
 from hexa.shapes import Failure, SelectionRequest, codes, profile
 from ...conditions import conditionOutcome, conditionPaths
+from ...functions.runtime import arithmetic, numeric
 from ...mapping.model import Mapping, MappingLine, MappingScope
 from ...mapping.operations import acceptedTypes, correspondenceScopes, correspondenceTarget, namedCorrespondenceScope
-from ...observations.model import Observations, activeHandles, observationStatus
+from ...observations.model import Observations, activeHandles, canonicalNumber, observationStatus, timestampValue
 from ...observations.operations import mergeObservationLogs, observationsFromJson, observationsToJson, reconcileObservations, sourceToken
 from ...observations.rooted import Evidence, Witness, conflicted, inContext, roleValidity
-from ...ontology.model import Model, ViewInput, isSymmetric, unkeyed
+from ...ontology.model import Model, ViewInput, isSetValued, isSymmetric, unkeyed
 from ...ontology.rooted import Field, Hop, RootedView, fieldFor, memberMatches
 from ...text import FormatError, isName, isPath
-from ...mapping.reversal import Lossy, Reverser
-from .catalogue import ListDirection, ListFilter, ListPage, ListRead, ListSearch, ListSort, ViewRead, planReadSteps, readLink, readSelection
-from .compiler import SELF, MappingCompiler
+from ...mapping.reversal import Reverser
+from .catalogue import (
+	RANGE_OPERATORS, RANGE_TYPES, ListDirection, ListFilter, ListPage, ListRead, ListSearch, ListSort, ViewRead, planReadSteps, readLink, readSelection, sourceKey,
+)
+from .compiler import SELF, MappingCompiler, isMulti
 from .operations import HexaBindingOperator, HexaMappingOperator
 from .requests import checkListRequest, checkRequest, listRequestFor, requestFor, requestSource, requestTemplate
+from .vocabulary import DURATION_MONTHS, DURATION_SECONDS
 
 # -----------------------------------------------------------------------------
 #
@@ -113,6 +118,67 @@ def lineValues(reader, line) -> frozenset | None:
 	if "call" in expr and len(expr["args"]) == 1 and (decl := reader.owner.calls.evaluator.maps.get(expr["call"])) is not None:
 		return frozenset(item.toValue for item in decl.mapLines if item.toValue is not None)
 	return None
+
+
+def isValueMap(reverser: Reverser, expr: dict | None) -> bool:
+	"""Whether a mapping line's expression is a call to a value map (`@map`) on one argument."""
+	return isinstance(expr, dict) and expr.get("call") in reverser.maps and len(expr["args"]) == 1
+
+
+def pathText(expr: dict | None) -> str | None:
+	"""The source attribute an expression reads unchanged, as a dotted path; None for any other expression."""
+	steps = expr.get("path") if isinstance(expr, dict) else None
+	return ".".join(steps) if steps and all(isinstance(step, str) for step in steps) else None
+
+
+def rangeReversal(source, target) -> dict | None:
+	"""A plain path's bound type and its inverse scale or unit factor, if it preserves order."""
+	kind = target.builtin
+	if kind not in RANGE_TYPES or source.builtin != kind:
+		return None
+	left, right = source.qualifiers, target.qualifiers
+	if any(left.get(name, "?") != right.get(name, "?") for name in ("cur", "period")):
+		return None
+	if kind == "Percent" and left.get("scale", "?") != right.get("scale", "?"):
+		a, b = left.get("scale"), right.get("scale")
+		if a not in ("1", "100") or b not in ("1", "100"):
+			return None
+		factor = Fraction(int(a), int(b))
+	elif kind == "Duration" and left.get("unit", "?") != right.get("unit", "?"):
+		a, b = left.get("unit"), right.get("unit")
+		units = next((table for table in (DURATION_SECONDS, DURATION_MONTHS) if a in table and b in table), None)
+		if units is None:
+			return None
+		factor = Fraction(units[b], units[a])
+	else:
+		factor = Fraction(1)
+	return {"type": kind, **({"factor": [str(factor.numerator), str(factor.denominator)]} if factor != 1 else {})}
+
+
+def reverseBound(value: object, bound: dict) -> str:
+	"""Check the observations encoding and convert the bound without rounding."""
+	kind = bound["type"]
+	if not isinstance(value, str):
+		raise ValueError("a bound is a string-encoded scalar")
+	if kind in ("Date", "DateTime"):
+		timestampValue(value)
+		if ("T" in value) != (kind == "DateTime"):
+			raise ValueError(f"expected a {kind}")
+		return value
+	value = canonicalNumber(value)
+	if kind == "Integer" and (number := numeric(value)) != number.to_integral_value():
+		raise ValueError("expected an integer")
+	if "factor" in bound:
+		numerator, denominator = bound["factor"]
+		return arithmetic("divide", [arithmetic("multiply", [value, numerator]), denominator], exact=True)
+	return value
+
+
+def testedValues(condition: dict, path: list) -> list[str] | None:
+	"""The values a condition lists for `path`, when it is a single test of that path for values; None otherwise."""
+	if condition.get("path") != path:
+		return None
+	return [condition["value"]] if "value" in condition else list(condition["values"]) if "values" in condition else None
 
 
 def readCode(reason: object):
@@ -286,9 +352,7 @@ class HexaViewOperator:
 	# -- List views ---------------------------------------------------------------
 
 	def listQuery(self, name: str, view: RootedView, step: str) -> dict:
-		"""What a list view's queries may use (spec-09 "Key queries"): its list read, each root field a filter of the list
-		read takes, by operator, with the values a value map's line reverses; the fields it sorts by, with its spellings;
-		and its sort, direction and page parameters."""
+		"""The list query's available filters and sorts, including how values reach the list read (spec-09)."""
 		read = self.reads[step]
 		table = {"read": step, "filters": {}, "sorts": {}}
 		spellings = {key: spelling for spelling, key in view.defaults.items()}
@@ -311,39 +375,148 @@ class HexaViewOperator:
 		if page:
 			table["page"] = page
 		reverser = Reverser(self.mapping, self.source, self.target, self.mapper.libraries)
-		scopes = [scope for scope in correspondenceScopes(self.sourceModel, self.mapping, read.rows)
+		rootScopes = [scope for scope in correspondenceScopes(self.sourceModel, self.mapping, read.rows)
 			if scope.target == self.rootTargets[name] or self.targetModel.isA(self.rootTargets[name], scope.target)]
+		sources, matches, routes = {}, None, defaultdict(set)
+		filterOwners = {item.of or read.rows for item in read.parameters.values() if isinstance(item, ListFilter)}
 		for key, projection in view.selections.items():
-			field = projection.field
-			if projection.population != view.root or field.relation:
+			field, population = projection.field, projection.population
+			root = population == view.root
+			if root and not field.other:
+				owner, scopes = read.rows, rootScopes
+			else:
+				if not filterOwners or projection.contextPopulation:
+					continue
+				if matches is None:
+					matches = self.correspondences(view, self.steps[name], sources)
+					for path in view.paths.values():
+						hops = [hop for hop in path if hop.test is None]
+						if hops:
+							hop = hops[-1]
+							for a, b, _ in sources.get(hop.key, ()):
+								routes[a if hop.reverse else b].add(tuple((h.field, h.reverse) for h in hops))
+				guarded = view.guardedLinks.get((population, field.relation, field.roles))
+				if any(hop.test is not None or not matches[hop.key] or matches[hop.key][0]["supplier"] != step
+					for hop in view.paths[guarded or population]):
+					continue
+				owners = {subject for subject, _, _ in sources.get(key, ())}
+				if not matches[key] or matches[key][0]["supplier"] != step or len(owners) != 1:
+					continue
+				owner, = owners
+				if owner not in filterOwners:
+					continue
+				# NOTE: Root predicates may follow `$` to another projection of this record, not a reference to another record.
+				if owner == read.rows and any(not all(same for _, _, same in sources[hop.key]) for hop in view.paths[population]):
+					continue
+				if owner != read.rows and len(routes[owner]) > 1:
+					continue
+				scopes = rootScopes if root else correspondenceScopes(self.sourceModel, self.mapping, owner)
+			groups = [[line for line in scope.lines if not line.candidate
+				and (line.verb == field.member and writesViewField(self.targetModel, scope, line, field) if field.relation
+					else line.target and unkeyed(line.target) == field.member and self.targetModel.isA(scope.target, field.owner))]
+				for scope in scopes]
+			groups = [group for group in groups if group]
+			if (not root or field.other) and len(groups) != 1:
 				continue
-			line = next((line for scope in scopes for line in scope.lines if line.target and unkeyed(line.target) == field.member and line.when is None), None)
-			source, values = self.lineSource(reverser, line.expr if line else None)
+			lines = [line for group in groups for line in group]
+			source, values = self.fieldSource(reverser, read.rows, lines)
 			if source is None:
 				continue
 			spelling = spellings.get(key, key)
+			location = {"of": owner, "population": population} if not root else {}
+			filters = {}
 			for parameter, item in read.parameters.items():
-				if isinstance(item, ListFilter) and item.attr == source and not (values is not None and item.operator == "contains"):
-					table["filters"].setdefault(spelling, {})[item.operator] = {"parameter": parameter, **({"values": values} if values is not None else {})}
-				elif isinstance(item, ListSort) and source in item.spellings and values is None:
+				if isinstance(item, ListFilter) and (item.of or read.rows) == owner and item.attr == source:
+					entry = {"parameter": parameter, **location}
+					if values is not None:
+						if item.operator not in ("eq", "in"):
+							continue
+						entry["values"] = values
+					elif field.other:
+						if item.operator not in ("eq", "in", "exists") or len(lines) != 1:
+							continue
+						attr = self.sourceModel.lookup(owner, source)
+						reference = self.sourceModel.resolveType(attr.type, attr.ann)
+						keyAttr = sourceKey(self.sourceModel, reference.path) if reference.kind in ("entity", "relation") else None
+						if keyAttr is None:
+							continue
+						entry["reference"] = {"path": reference.path, "attr": keyAttr}
+					elif item.operator in RANGE_OPERATORS:
+						if len(lines) != 1 or lines[0].qualifiers or projection.contextPopulation:
+							continue
+						sourceAttr = self.sourceModel.lookup(owner, source)
+						targetAttr = self.targetModel.lookup(field.owner, field.member)
+						if isMulti(self.targetModel, targetAttr):
+							continue
+						bound = rangeReversal(self.sourceModel.resolveType(sourceAttr.type, sourceAttr.ann),
+							self.targetModel.resolveType(targetAttr.type, targetAttr.ann))
+						if not bound:
+							continue
+						entry["bound"] = bound
+					filters[item.operator] = entry
+				elif root and not field.other and isinstance(item, ListSort) and source in item.spellings and values is None:
 					table["sorts"][spelling] = item.spellings[source]
+			if values is not None and any(isinstance(sources, list) for sources in values.values()):
+				# NOTE: A target value standing for several source values filters by the list read's `in`; without one,
+				# `eq` takes the values that stand for one (spec-09 "Key queries", DEC0039).
+				if "in" in filters:
+					filters["eq"] = filters["in"]
+				elif "eq" in filters:
+					filters["eq"]["values"] = {value: sources[0] for value, sources in values.items() if len(sources) == 1}
+			if filters:
+				table["filters"][spelling] = filters
 		return table
 
-	def lineSource(self, reverser: Reverser, expr: dict | None) -> tuple[str | None, dict | None]:
-		"""The source attribute a mapping line reads, and for a value map's line, each target value's source value; none
-		for a line that does not reverse so (spec-04 Reversal)."""
-		values = None
-		if expr is not None and "call" in expr and expr["call"] in reverser.maps and len(expr["args"]) == 1:
-			try:
-				reverser.reverseMap(expr["call"])
-			except Lossy:
-				return None, None
-			values = {line.toValue: line.fromValue for line in reverser.maps[expr["call"]].mapLines}
-			expr = expr["args"][0]
-		steps = expr.get("path") if isinstance(expr, dict) else None
-		if not steps or not all(isinstance(step, str) for step in steps):
+	def fieldSource(self, reverser: Reverser, rows: str, lines: list[MappingLine]) -> tuple[str | None, dict | None]:
+		"""The source attribute a field's mapping lines read, and, unless one line passes its value unchanged, each target
+		value's source value, or source values when one stands for several; none for lines whose target value the
+		attribute alone does not give (spec-04 Reversal, spec-09 "Key queries")."""
+		literals = [line for line in lines if isinstance(line.expr, dict) and isinstance(line.expr.get("text"), str)]
+		readers = [line for line in lines if line not in literals]
+		if len(readers) > 1:
 			return None, None
-		return ".".join(steps), values
+		reader = readers[0] if readers else None
+		mapped = reader is not None and isValueMap(reverser, reader.expr)
+		if reader is not None and reader.when is None and not literals and not mapped:
+			return pathText(reader.expr), None
+		# NOTE: Repeated lines test one path, sharing no value, at most one without `when` (spec-04 Mappings): when that
+		# path is the attribute the field's line reads, or the literal lines alone test, its value alone gives the field's.
+		read = reader.expr["args"][0] if mapped else reader.expr if reader is not None else None
+		path = read.get("path") if isinstance(read, dict) else next((line.when.get("path") for line in literals if line.when), None)
+		source = pathText({"path": path}) if isinstance(path, list) else None
+		if source is None:
+			return None, None
+		listed = {id(line): testedValues(line.when, path) for line in lines if line.when is not None}
+		if any(values is None for values in listed.values()):
+			return None, None
+		if mapped:
+			decl = reverser.maps[reader.expr["call"]]
+			if isSetValued(decl):
+				return None, None
+			forward = {item.fromValue: item.toValue for item in decl.mapLines}
+			domain = list(forward)
+		else:
+			# NOTE: A value passing unchanged, or given by a default literal, is one of the attribute's closed vocabulary.
+			forward, domain = None, self.sourceVocabulary(rows, source)
+			if domain is None and (reader is not None or any(line.when is None for line in literals)):
+				return None, None
+		gives = lambda line, value: line.expr["text"] if line in literals else forward.get(value) if mapped else value
+		default = next((line for line in lines if line.when is None), None)
+		values: dict[str, list[str]] = {}
+		for value in dict.fromkeys([*(domain or []), *(item for items in listed.values() for item in items)]):
+			line = next((line for line in lines if line.when is not None and value in listed[id(line)]), default)
+			target = gives(line, value) if line is not None else None
+			if target is not None:
+				values.setdefault(target, []).append(value)
+		if all(len(sources) == 1 for sources in values.values()):
+			return source, {target: sources[0] for target, sources in values.items()}
+		return source, values
+
+	def sourceVocabulary(self, rows: str, source: str) -> list[str] | None:
+		"""The values of the closed vocabulary attribute `source` of the source type `rows`; None for any other type."""
+		attr = self.sourceModel.lookupAttributePath(rows, source)
+		resolved = self.sourceModel.resolveType(attr.type, attr.ann) if attr is not None else None
+		return list(resolved.values or []) if resolved is not None and resolved.kind == "vocab" and not resolved.open else None
 
 	def compileQuery(self, view: str, query: object) -> dict:
 		"""A list view's query as its list read's parameters, with the page it asks for (spec-09 "Key queries")."""
@@ -352,7 +525,7 @@ class HexaViewOperator:
 			raise ValueError(f"{view}: no list read of {rooted.input.path}")
 		if not isinstance(query, dict) or set(query) - {"filter", "search", "sort", "page"}:
 			raise ValueError(f"{view}: a query is {{filter?, search?, sort?, page?}}")
-		parameters, stored, modes = {}, [], set()
+		parameters, stored, modes, empty = {}, [], set(), False
 		search = query.get("search")
 		if search is not None and not isinstance(search, str):
 			raise ValueError(f"{view}: a search is text")
@@ -362,29 +535,47 @@ class HexaViewOperator:
 			parameters[table["search"]] = search
 		filter = query.get("filter")
 		predicates = [] if filter is None else filter["and"] if isinstance(filter, dict) and set(filter) == {"and"} else [filter]
+		if not isinstance(predicates, list):
+			raise ValueError(f"{view}: and lists predicates")
 		for predicate in predicates:
 			if isinstance(predicate, dict) and set(predicate) == {"not"}:
 				# NOTE: A store-held predicate under `not` excludes the keys an index finds (spec-09 "Key queries").
 				stored.append(self.storePredicate(view, table, predicate["not"]))
 				modes.add("exclude")
 				continue
-			if isinstance(predicate, dict) and predicate.get("field") in table.get("stores", {}):
+			field = predicate.get("field") if isinstance(predicate, dict) else None
+			if isinstance(field, str) and field in table.get("stores", {}):
 				stored.append(self.storePredicate(view, table, predicate))
 				modes.add("include")
 				continue
 			operators = [key for key in predicate if key != "field"] if isinstance(predicate, dict) else []
-			if len(operators) != 1 or not isinstance(predicate.get("field"), str):
-				raise ValueError(f"{view}: a predicate is {{field, eq|in|exists|contains}}")
+			if len(operators) != 1 or not isinstance(field, str):
+				raise ValueError(f"{view}: a predicate names a field and one operator")
 			operator, value = operators[0], predicate[operators[0]]
-			entry = table["filters"].get(predicate["field"], {}).get(operator)
+			entry = table["filters"].get(field, {}).get(operator)
 			if entry is None:
-				raise ValueError(f"Session.Unfilterable: {view} cannot filter {predicate['field']} by {operator}")
-			if "values" in entry:
+				raise ValueError(f"Session.Unfilterable: {view} cannot filter {field} by {operator}")
+			parameter = entry["parameter"]
+			if parameter in parameters:
+				raise ValueError(f"Session.Unfilterable: {field} fills the same parameter more than once")
+			if "bound" in entry:
+				try:
+					value = reverseBound(value, entry["bound"])
+				except (ValueError, DecimalException) as error:
+					raise ValueError(f"Session.Unfilterable: {field}: {error}") from None
+			elif "reference" in entry:
+				value = self.referenceFilter(field, operator, value, entry["reference"])
+				if value is None or value == []:
+					empty = True
+			elif "values" in entry:
 				items = value if operator == "in" else [value]
-				if any(not isinstance(item, str) or item not in entry["values"] for item in items):
-					raise ValueError(f"Session.Unfilterable: {predicate['field']} has no source value for {value!r}")
-				value = [entry["values"][item] for item in items] if operator == "in" else entry["values"][value]
-			parameters[entry["parameter"]] = value
+				if not isinstance(items, list) or any(not isinstance(item, str) or item not in entry["values"] for item in items):
+					raise ValueError(f"Session.Unfilterable: {field} has no source value for {value!r}")
+				# NOTE: A target value may stand for several source values, which the list read's `in` takes (DEC0039).
+				listed = operator == "in" or any(isinstance(entry["values"][item], list) for item in items)
+				sources = [source for item in items for source in (entry["values"][item] if isinstance(entry["values"][item], list) else [entry["values"][item]])]
+				value = list(dict.fromkeys(sources)) if listed else sources[0]
+			parameters[parameter] = value
 		sort = query.get("sort") or []
 		if not isinstance(sort, list) or len(sort) > 1:
 			raise ValueError(f"Session.Unsortable: {view} sorts by one field")
@@ -413,7 +604,7 @@ class HexaViewOperator:
 			parameters[table["page"]["number"]] = number - 1 + table["page"]["first"]
 		if "size" in table.get("page", {}):
 			parameters[table["page"]["size"]] = size
-		compiled = {"parameters": parameters, "page": {"number": number, "size": size}}
+		compiled = {"parameters": parameters, "page": {"number": number, "size": size}, **({"empty": True} if empty else {})}
 		if stored:
 			indexes = {index for index, _ in stored}
 			keys = table.get("keys", {}).get(next(iter(modes))) if len(modes) == 1 else None
@@ -423,6 +614,21 @@ class HexaViewOperator:
 			compiled["keys"] = {"index": next(iter(indexes)), "filter": filters[0] if len(filters) == 1 else {"and": filters},
 				"mode": next(iter(modes)), **keys}
 		return compiled
+
+	def referenceFilter(self, field: str, operator: str, value: object, reference: dict) -> object:
+		"""Reverse reference values to source keys. `None` or `[]` means the predicate can match no row."""
+		if operator == "exists" and value is True:
+			return True
+		items = value if operator == "in" else [value]
+		if operator == "exists" or not isinstance(items, list) or any(
+			not isinstance(item, dict) or set(item) != {"ref"} or not isinstance(item["ref"], str) or not isName(item["ref"]) for item in items):
+			raise ValueError(f"Session.Unfilterable: {field} needs a reference, references for in, or exists: true")
+		input = ViewInput("reference", reference["path"], reference["attr"])
+		reverse = getattr(self.access, "rootValue", None)
+		if items and not callable(reverse):
+			raise ValueError(f"Session.Unfilterable: {field} needs the host's rootValue")
+		keys = list(dict.fromkeys(key for item in items if (key := reverse(input, item["ref"])) is not None))
+		return keys if operator == "in" else next(iter(keys), None)
 
 	@staticmethod
 	def storePredicate(view: str, table: dict, predicate: object) -> tuple[str, dict]:
@@ -455,8 +661,8 @@ class HexaViewOperator:
 				return True
 		return False
 
-	def correspondences(self, view: RootedView, steps: dict) -> dict:
-		"""Follow mapping correspondences from the seed to select a read for each population field."""
+	def correspondences(self, view: RootedView, steps: dict, sources: dict | None = None) -> dict:
+		"""Find each field's supplying read and, when requested, its source row types and same-record links."""
 		fields = {projection.field for projection in view.selections.values()} | {h.field for path in view.paths.values() for h in path}
 		# A link whose relation has a context can also be written by both roles of the same mapped association.
 		roleFields = {f: tuple(fieldFor(self.targetModel, f.association[0], role) for role in f.association[1:])
@@ -503,7 +709,7 @@ class HexaViewOperator:
 				for f in matches:
 					a, b = (objectType, subjectType) if line.verb and line.verb != f.member else (subjectType, objectType)
 					if f in fields:
-						inputs[f].append((a, b, required, conditions))
+						inputs[f].append((a, b, required, conditions, not scope.into and line.expr == {"path": SELF}))
 						produces[f].append((subjectType, lineValues(reader, line)))
 					if f in associationFields:
 						for origin in origins:
@@ -514,13 +720,14 @@ class HexaViewOperator:
 				directions.append((other, owner))
 			for roles in rolesWritten.values():
 				for start, end in directions:
-					inputs[f].extend((a, b, ra | rb, ca + cb)
+					inputs[f].extend((a, b, ra | rb, ca + cb, False)
 						for a, ta, ra, ca in roles.get(start, ()) if self.targetModel.isA(ta, f.owner)
 						for b, tb, rb, cb in roles.get(end, ()) if self.targetModel.isA(tb, f.other))
 
 		matches = {}
-		def supplies(step, candidates):
-			return any(deps <= self.footprints[step] and not self.refutes(step, conditions) for _, _, deps, conditions in candidates)
+		def admitted(step, candidates):
+			return ((a, b, same) for a, b, deps, conditions, same in candidates
+				if deps <= self.footprints[step] and not self.refutes(step, conditions))
 
 		def keyedBy(step: str, type: str) -> bool:
 			"""Whether a read's input corresponds to instances of `type`: the read of a group for a group's rows."""
@@ -531,8 +738,10 @@ class HexaViewOperator:
 			for rows reached backwards, the reads keyed by their parent population's type (`parent`)."""
 			order = sorted(steps, key=lambda s: rows is not None and self.reads[s].key != self.reads[rows].key
 				or parent is not None and not keyedBy(s, parent))
-			supplier = next((s for s in order if supplies(s, candidates)), None)
+			supplier = next((s for s in order if any(admitted(s, candidates))), None)
 			matches[key] = [{"resolved": True, "supplier": supplier}] if candidates else []
+			if sources is not None and supplier is not None:
+				sources[key] = set(admitted(supplier, candidates))
 			return supplier
 
 		# A shared target type need not have the same source rows in two populations, nor the same read: rows reached
@@ -780,9 +989,11 @@ class HexaViewOperator:
 
 	def describeRead(self, name: str, value: object) -> dict:
 		"""The host's description of a read, else its request (its template while the value is the placeholder `{name}`)."""
+		read = self.reads[name]
+		if isinstance(read, ListRead) and value.get("empty"):
+			return {}
 		if callable(describe := getattr(self.access, "describe", None)):
 			return describe(name, value)
-		read = self.reads[name]
 		if read.request is None:
 			return {}
 		if isinstance(read, ListRead):
@@ -798,6 +1009,8 @@ class HexaViewOperator:
 	def readEffect(self, name: str, value: object) -> dict:
 		"""The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once."""
 		read = self.reads[name]
+		if isinstance(read, ListRead) and value.get("empty"):
+			return {"empty": True}
 		try:
 			if isinstance(read, ListRead) and "keys" in value:
 				# NOTE: The host runs the index query and the list read, and answers only the list read (spec-09 "Key queries").
@@ -837,6 +1050,8 @@ class HexaViewOperator:
 		read, gaps, logs = self.reads[name], [], []
 		if "failure" in item:
 			return {"status": "unavailable", "gaps": [], "reason": readReason(item["failure"]), "failure": item["failure"]}
+		if item.get("empty"):
+			sent = {"status": "ok", "result": {"empty": True}}
 		if sent["status"] != "ok":
 			return {"status": "unavailable", "gaps": [], "reason": sent["reason"], "failure": sent["failure"]}
 		if isinstance(read, ListRead) and sent["result"].get("empty"):

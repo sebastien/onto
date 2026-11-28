@@ -1,0 +1,146 @@
+"""List query bounds and their exact reversal (spec-09 "Key queries", DEC0040)."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("hexa.shapes")
+
+from onto import Source, loadBinding, loadMapping, loadOntology  # noqa: E402
+from onto.integrations.hexa import HexaViewOperator, ListFilter, ListPage, ListRead  # noqa: E402
+from onto.integrations.hexa.operations import HexaMappingOperator  # noqa: E402
+
+
+CRM = loadOntology([Source("crm.onto", """
+@ontology Crm card=?
+Contract
+  1 Id Text {key}
+  Due Date
+  CapturedAt DateTime
+  Ratio Percent {scale=1}
+  Term Duration {unit=Year}
+  Count Integer
+  Name Text
+""".lstrip())])
+APP = loadOntology([Source("app.onto", """
+@ontology App card=?
+@use Crm as C
+Contract
+  Due Date
+  CapturedAt DateTime
+  Rate Percent {scale=100}
+  Term Duration {unit=Month}
+  * Terms Duration {unit=Month}
+  Count Integer
+  Name Text
+
+@view Contracts(ids: * C/Contract.Id) {page=2}
+  contracts: Contract
+  contracts.Due
+  contracts.CapturedAt
+  contracts.Rate
+  contracts.Term
+  contracts.Terms
+  contracts.Count
+  contracts.Name
+""".lstrip())], [CRM])
+MAPPING = loadMapping(CRM, APP, Source("contracts.map", """
+@mapping Crm -> App
+Contract -> Contract
+  Due <- Due
+  CapturedAt <- CapturedAt
+  Rate <- Ratio
+  Term <- Term
+  Terms <- Term
+  Count <- Count
+  Name <- Name
+""".lstrip()))
+BINDING = loadBinding(CRM, Source("contracts.bind", """
+@binding Crm format=json
+Contract <- rows[*] {id=id}
+  Id <- id
+  Due <- due
+  CapturedAt <- capturedAt
+  Ratio <- ratio
+  Term <- term
+  Count <- count
+  Name <- name
+""".lstrip()))
+
+
+def contracts(*, absent="omit", rateAbsent=None, extra=None):
+	parameters = {"dueFrom": ListFilter("Due", "gte"), "dueUntil": ListFilter("Due", "lte"),
+		"capturedBefore": ListFilter("CapturedAt", "lt"),
+		"rateAbove": ListFilter("Ratio", "gt", spelling={"mode": "MoreThan", "value": "{value}"}, absent=rateAbsent),
+		"termFrom": ListFilter("Term", "gte"), "countAbove": ListFilter("Count", "gt"),
+		"page": ListPage("number"), "size": ListPage("size"), **(extra or {})}
+	read = ListRead("Crm/Contract", [BINDING],
+		{"method": "POST", "path": "/contracts", "body": {"due": {"from": "{dueFrom}", "until": "{dueUntil}"},
+			"capturedBefore": "{capturedBefore}", "rate": "{rateAbove}", "term": "{termFrom}", "count": "{countAbove}",
+			"page": "{page}", "size": "{size}"}},
+		parameters, total="count", absent=absent)
+	return HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, {},
+		SimpleNamespace(rootHandle=lambda _input, value, _kind: value), lists={"contracts": read})
+
+
+def plan(operator, *predicates):
+	query = {"filter": {"and": list(predicates)}} if predicates else {}
+	return asyncio.run(operator.plan("Contracts", {"ids": query}))
+
+
+def testTwoDateBoundsFillTheSameRequestMember() -> None:
+	result = plan(contracts(), {"field": "Contract.Due", "gte": "2026-12-01"}, {"field": "Contract.Due", "lte": "2026-12-31"},
+		{"field": "Contract.CapturedAt", "lt": "2026-12-20T10:30:00+13:00"})
+	assert result["steps"][0]["body"] == {"due": {"from": "2026-12-01", "until": "2026-12-31"},
+		"capturedBefore": "2026-12-20T10:30:00+13:00", "page": 0, "size": 2}
+
+
+def testSpelledAndConvertedBoundsReachTheRequestExactly() -> None:
+	result = plan(contracts(), {"field": "Contract.Rate", "gt": "5"}, {"field": "Contract.Term", "gte": "18"},
+		{"field": "Contract.Count", "gt": "1"})
+	assert result["steps"][0]["body"] == {"rate": {"mode": "MoreThan", "value": "0.05"}, "term": "1.5", "count": "1",
+		"page": 0, "size": 2}
+	assert plan(contracts(absent="null"))["steps"][0]["body"]["rate"] is None
+	assert "rate" not in plan(contracts())["steps"][0]["body"]
+
+
+def testASpelledParameterCanBeOmittedWhileOtherParametersStayNull() -> None:
+	operator = contracts(absent="null", rateAbsent="omit")
+	body = plan(operator)["steps"][0]["body"]
+	assert "rate" not in body
+	assert body["term"] is None
+	assert plan(operator, {"field": "Contract.Rate", "gt": "5"})["steps"][0]["body"]["rate"] == {"mode": "MoreThan", "value": "0.05"}
+
+
+@pytest.mark.parametrize("predicate", [
+	{"field": "Contract.Term", "gte": "1"},
+	{"field": "Contract.Terms", "gte": "18"},
+	{"field": "Contract.Rate", "gt": 5},
+	{"field": "Contract.Rate", "gt": None},
+	{"field": "Contract.Due", "gte": "2026-11-31"},
+	{"field": "Contract.Due", "gte": "2026-12-01T09:30:00"},
+	{"field": "Contract.CapturedAt", "lt": "2026-12-01"},
+	{"field": "Contract.Count", "gt": "2.5"},
+	{"field": "Contract.Count", "gt": "10\n"},
+	{"field": "Contract.Rate", "gt": "1e999999999999999999999999"},
+	{"field": "Contract.Name", "gt": "Z"},
+])
+def testInvalidInexactAndUnsupportedBoundsAreRefused(predicate) -> None:
+	with pytest.raises(ValueError, match="Session.Unfilterable"):
+		plan(contracts(), predicate)
+
+
+def testAReadCannotDeclareABoundOnText() -> None:
+	with pytest.raises(ValueError, match="range filter.*Name"):
+		contracts(extra={"name": ListFilter("Name", "gt")})
+
+
+def testABoundCannotOverwriteAnotherBound() -> None:
+	with pytest.raises(ValueError, match="Session.Unfilterable"):
+		plan(contracts(), {"field": "Contract.Due", "gte": "2026-12-02"}, {"field": "Contract.Due", "gte": "2026-12-01"})
+
+
+# EOF

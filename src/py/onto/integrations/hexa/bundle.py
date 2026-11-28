@@ -204,7 +204,8 @@ def inputJson(item: ViewInput) -> dict:
 def listParameterJson(item) -> dict:
 	"""A list read's parameter (spec-09 "List reads"), by its kind."""
 	if isinstance(item, ListFilter):
-		return {"kind": "filter", "attr": item.attr, "operator": item.operator}
+		return {"kind": "filter", "attr": item.attr, "operator": item.operator,
+			**{key: value for key in ("of", "spelling", "absent") if (value := getattr(item, key)) is not None}}
 	if isinstance(item, ListKeys):
 		return {"kind": "keys", "mode": item.mode, "limit": item.limit}
 	if isinstance(item, ListSort):

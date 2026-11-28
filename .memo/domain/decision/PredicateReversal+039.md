@@ -22,10 +22,15 @@ list read handled the source statuses itself.
 
 **Decision**:
 - A filter asks only which source values give a target value. A field filled
-  through one single-valued `@map` line, with literal lines beside it, filters
-  when every `when` among them tests the attribute the map reads for listed
+  by at most one line reading an attribute, unchanged or through a single-valued
+  `@map`, with literal lines beside it, filters when every `when` among them
+  tests that attribute (or, with literal lines alone, one attribute) for listed
   values. A target value's **source values** are those its literal's condition
-  lists, or those the map gives it that the map line's condition admits.
+  lists, or those the reading line gives it that its condition admits.
+- A value passing unchanged beside literal lines filters through the source
+  attribute's closed vocabulary; open text does not filter. Before, such a line
+  filtered as if the literals were not there, sending a literal's value to the
+  system unchanged.
 - A query's `in` takes the list read's `in` of all its values' source values.
   Its `eq` takes the list read's `eq` when each target value has one source
   value; otherwise the list read's `in`, and without one, `eq` takes only the

@@ -108,7 +108,7 @@ class RecordingAccess:
 		self.calls: dict[str, dict] = {}
 		if callable(getattr(access, "fetch", None)):
 			self.fetch = access.fetch
-		for name in ("rootHandle", "describe", "discover", "check"):
+		for name in ("rootHandle", "rootValue", "describe", "discover", "check"):
 			if callable(getattr(access, name, None)):
 				self.calls[name] = {}
 				setattr(self, name, getattr(self, "recorded" + name[0].upper() + name[1:]))
@@ -160,6 +160,9 @@ class RecordingAccess:
 
 	def recordedRootHandle(self, item, value, target):
 		return self.record("rootHandle", [item.key, value, target], lambda: self.access.rootHandle(item, value, target))
+
+	def recordedRootValue(self, item, handle):
+		return self.record("rootValue", [item.key, handle], lambda: self.access.rootValue(item, handle))
 
 	def recordedDescribe(self, step, value):
 		return self.record("describe", [step, value], lambda: self.access.describe(step, value))

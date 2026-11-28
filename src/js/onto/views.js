@@ -5,6 +5,7 @@
  * `access`, the only part that knows the source system:
  *
  * - `rootHandle(input, value, targetType)` translates a source identity into a target handle;
+ * - `rootValue(input, handle)` reverses a source identity for a list reference filter, or answers `null`;
  * - `describe(step, value)` describes a read without performing it;
  * - `fetch(step, value)` performs it and resolves to `{document, source, emptyTypes?, emptyInputs?}`;
  *   a `ViewReadError` is reported with its reason;
@@ -24,11 +25,14 @@ import { REGISTRY, member } from "hexa/core.js";
 import { parallel, pipe, plan, validate } from "hexa/combinators.js";
 import { run } from "hexa/runtime.js";
 import { loadBindingProgram } from "./binding.js";
+import { arithmetic } from "./functions.js";
 import { loadMappingProgram } from "./mapping.js";
 import { Model, unkeyed } from "./model.js";
 import { observationsFromJson, reconcileObservations, sourceState, sourceToken } from "./observations.js";
 import { listRequestFor, requestFor, requestSource, requestTemplate } from "./requests.js";
-import { RE_NAME, RE_PATH, activeHandles, intersectIntervals, jsonEqual, observationStatus, pyJson, referenceHandles, valueKey } from "./values.js";
+import {
+	RE_NAME, RE_PATH, activeHandles, canonicalNumber, intersectIntervals, jsonEqual, observationStatus, pyJson, referenceHandles, timestampValue, valueKey,
+} from "./values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -115,6 +119,23 @@ function keyValue(value, builtin) {
 	if (typeof value !== "string" || !["Integer", "Number"].includes(builtin)) return value;
 	const number = Number(value);
 	return Number.isFinite(number) ? number : value;
+}
+
+/** Check the bound's observations encoding and apply its inverse factor without rounding. */
+function reverseBound(value, { type, factor }) {
+	if (typeof value !== "string") throw new Error("a bound is a string-encoded scalar");
+	if (type === "Date" || type === "DateTime") {
+		timestampValue(value);
+		if (value.includes("T") !== (type === "DateTime")) throw new Error(`expected a ${type}`);
+		return value;
+	}
+	const number = canonicalNumber(value);
+	if (type === "Integer") {
+		const [mantissa, exponent = "0"] = number.split("e");
+		const fractionalPlaces = mantissa.split(".")[1]?.length ?? 0;
+		if (Number(exponent) < fractionalPlaces) throw new Error("expected an integer");
+	}
+	return factor ? arithmetic("divide", [arithmetic("multiply", [number, factor[0]]), factor[1]], { exact: true }) : number;
 }
 
 /** Each planned read's wave: 0 without a provider, one more than its provider's otherwise. */
@@ -521,12 +542,14 @@ export class ViewOperator {
 		if (!query || typeof query !== "object" || Array.isArray(query) || Object.keys(query).some(key => !["filter", "search", "sort", "page"].includes(key)))
 			throw new Error(`${view}: a query is {filter?, search?, sort?, page?}`);
 		const parameters = {}, filter = query.filter, search = query.search, stored = [], modes = new Set();
+		let empty = false;
 		if (search != null && typeof search !== "string") throw new Error(`${view}: a search is text`);
 		if (search) {
 			if (table.search === undefined) throw new Error(`Session.Unsearchable: ${view}'s list read takes no search`);
 			parameters[table.search] = search;
 		}
 		const predicates = filter == null ? [] : filter && typeof filter === "object" && valueKey(Object.keys(filter)) === valueKey(["and"]) ? filter.and : [filter];
+		if (!Array.isArray(predicates)) throw new Error(`${view}: and lists predicates`);
 		for (const predicate of predicates) {
 			if (predicate && typeof predicate === "object" && valueKey(Object.keys(predicate)) === valueKey(["not"])) {
 				// NOTE: A store-held predicate under `not` excludes the keys an index finds (spec-09 "Key queries").
@@ -540,16 +563,30 @@ export class ViewOperator {
 				continue;
 			}
 			const operators = predicate && typeof predicate === "object" ? Object.keys(predicate).filter(key => key !== "field") : [];
-			if (operators.length !== 1 || typeof predicate.field !== "string") throw new Error(`${view}: a predicate is {field, eq|in|exists|contains}`);
+			if (operators.length !== 1 || typeof predicate.field !== "string") throw new Error(`${view}: a predicate names a field and one operator`);
 			const [operator] = operators;
 			let value = predicate[operator];
-			const entry = table.filters[predicate.field]?.[operator];
+			const filters = Object.hasOwn(table.filters, predicate.field) ? table.filters[predicate.field] : {};
+			const entry = Object.hasOwn(filters, operator) ? filters[operator] : null;
 			if (!entry) throw new Error(`Session.Unfilterable: ${view} cannot filter ${predicate.field} by ${operator}`);
-			if (entry.values) {
+			if (Object.hasOwn(parameters, entry.parameter)) throw new Error(`Session.Unfilterable: ${predicate.field} fills the same parameter more than once`);
+			if (entry.bound) {
+				try {
+					value = reverseBound(value, entry.bound);
+				} catch (error) {
+					throw new Error(`Session.Unfilterable: ${predicate.field}: ${error.message}`);
+				}
+			} else if (entry.reference) {
+				value = this.referenceFilter(predicate.field, operator, value, entry.reference);
+				if (value == null || Array.isArray(value) && !value.length) empty = true;
+			} else if (entry.values) {
 				const items = operator === "in" ? value : [value];
 				if (!Array.isArray(items) || items.some(item => typeof item !== "string" || !Object.hasOwn(entry.values, item)))
 					throw new Error(`Session.Unfilterable: ${predicate.field} has no source value for ${JSON.stringify(value)}`);
-				value = operator === "in" ? items.map(item => entry.values[item]) : entry.values[value];
+				// NOTE: A target value may stand for several source values, which the list read's `in` takes (DEC0039).
+				const listed = operator === "in" || items.some(item => Array.isArray(entry.values[item]));
+				const sources = items.flatMap(item => entry.values[item]);
+				value = listed ? [...new Set(sources)] : sources[0];
 			}
 			parameters[entry.parameter] = value;
 		}
@@ -572,7 +609,7 @@ export class ViewOperator {
 		if (size > limit) throw new Error(`Session.PageTooLarge: ${view} reads at most ${limit} rows a page`);
 		if (table.page?.number !== undefined) parameters[table.page.number] = number - 1 + table.page.first;
 		if (table.page?.size !== undefined) parameters[table.page.size] = size;
-		const compiled = { parameters, page: { number, size } };
+		const compiled = { parameters, page: { number, size }, ...(empty ? { empty: true } : {}) };
 		if (stored.length) {
 			const indexes = new Set(stored.map(([index]) => index)), keys = modes.size === 1 ? table.keys?.[[...modes][0]] : undefined;
 			if (indexes.size > 1 || !keys) throw new Error(`Session.Unfilterable: ${view} filters its store-held fields with one index, all included or all excluded`);
@@ -580,6 +617,19 @@ export class ViewOperator {
 			compiled.keys = { index: [...indexes][0], filter: filters.length === 1 ? filters[0] : { and: filters }, mode: [...modes][0], ...keys };
 		}
 		return compiled;
+	}
+
+	/** Reverse reference values to source keys. A null or empty list means the predicate can match no row. */
+	referenceFilter(field, operator, value, reference) {
+		if (operator === "exists" && value === true) return true;
+		const items = operator === "in" ? value : [value];
+		if (operator === "exists" || !Array.isArray(items) || items.some(item => !item || typeof item !== "object"
+			|| Object.keys(item).length !== 1 || typeof item.ref !== "string" || !RE_NAME.test(item.ref)))
+			throw new Error(`Session.Unfilterable: ${field} needs a reference, references for in, or exists: true`);
+		if (items.length && typeof this.access.rootValue !== "function") throw new Error(`Session.Unfilterable: ${field} needs the host's rootValue`);
+		const input = { name: "reference", ...reference, key: `${reference.path}.${reference.attr}` };
+		const keys = [...new Set(items.map(({ ref }) => this.access.rootValue(input, ref)).filter(key => key != null))];
+		return operator === "in" ? keys : keys[0] ?? null;
 	}
 
 	/** A predicate on a store-held field as its index's filter: `eq`, `in`, or `exists` (spec-08 "Indexes"). */
@@ -604,8 +654,9 @@ export class ViewOperator {
 
 	/** The host's description of a read, else its request (its template while the value is the placeholder `{name}`). */
 	describeRead(name, value) {
-		if (typeof this.access?.describe === "function") return this.access.describe(name, value);
 		const read = this.reads[name];
+		if (read.list && value.empty) return {};
+		if (typeof this.access?.describe === "function") return this.access.describe(name, value);
 		if (!read.request) return {};
 		if (read.list) return listRequestFor(read, value.parameters);
 		return value === `{${read.input.name}}` ? requestTemplate(read) : requestFor(read, value);
@@ -620,6 +671,7 @@ export class ViewOperator {
 	/** The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once. */
 	readEffect(name, value) {
 		const read = this.reads[name];
+		if (read.list && value.empty) return { empty: true };
 		let effect;
 		try {
 			// NOTE: The host runs the index query and the list read, and answers only the list read (spec-09 "Key queries").
@@ -658,6 +710,7 @@ export class ViewOperator {
 	*readProcess(env, name, value, item, sent) {
 		const read = this.reads[name], gaps = [], logs = [];
 		if (item.failure) return { status: "unavailable", gaps: [], reason: readReason(item.failure), failure: item.failure };
+		if (item.empty) sent = { status: "ok", result: { empty: true } };
 		if (sent.status !== "ok") return { status: "unavailable", gaps: [], reason: sent.reason, failure: sent.failure };
 		// NOTE: An include no key matched: the host read nothing, and the page has no rows.
 		if (read.list && sent.result?.empty) return { status: "ok", logs: [], gaps: [], discovered: [], emptyTypes: [], emptyInputs: [], total: 0 };

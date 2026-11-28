@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from ...binding.model import Binding
 from ...conditions import conditionFromJson, parseCondition, testValues
@@ -42,15 +42,23 @@ class ViewRead:
 
 # NOTE: A list read's parameters (spec-09 "List reads"), each filling one `{name}` placeholder of its request.
 
-LIST_OPERATORS = ("eq", "in", "exists", "contains")
+RANGE_OPERATORS = ("gt", "gte", "lt", "lte")
+RANGE_TYPES = ("Date", "DateTime", "Integer", "Number", "Amount", "Percent", "Duration")
+LIST_OPERATORS = ("eq", "in", "exists", "contains", *RANGE_OPERATORS)
 
 
 @dataclass(slots=True, frozen=True)
 class ListFilter:
-	"""A filter on a source attribute of the rows, with the operator the endpoint applies (`contains`: in part)."""
+	"""A filter on a source attribute of the rows and the operator the endpoint applies.
+
+	`of` names a related source type supplied by the list. `spelling`, when given, wraps the parameter at `{value}`.
+	`absent` overrides the read's treatment of this placeholder when it has no value."""
 
 	attr: str
 	operator: str
+	spelling: object = None
+	of: str | None = None
+	absent: str | None = None
 
 
 @dataclass(slots=True, frozen=True)
@@ -122,23 +130,39 @@ class ListRead:
 		return self.input.key
 
 	def bound(self, model: Model) -> ListRead:
-		"""A copy whose `input` is the rows' key, after checking its parameters against the rows' type."""
-		keys = [name for name, attr in model.entityAttrs(self.rows).items() if annotation(attr.ann, "key") is True] if model.get(self.rows) else []
-		if len(keys) != 1:
+		"""A copy with a resolved row key and filter types, after checking its parameters."""
+		key = sourceKey(model, self.rows)
+		if key is None:
 			raise ValueError(f"the rows of a list read are of a source type with one {{key}} attribute, not {self.rows}")
 		kinds: dict[type, list[str]] = {}
+		parameters = dict(self.parameters)
+		boundTypes = {kind for binding in self.bindings for scope in binding.scopes for kind in model.lineage(scope.type)}
 		for name, parameter in self.parameters.items():
 			kinds.setdefault(type(parameter), []).append(name)
+			owner = self.rows
+			if isinstance(parameter, ListFilter) and parameter.of is not None:
+				decl = model.get(parameter.of) or model.get(f"{model.ontology.namespace}/{parameter.of}")
+				if decl is None or decl.path not in boundTypes:
+					raise ValueError(f"{name}: related source type {parameter.of} is not bound by the list read")
+				owner = decl.path
+				parameters[name] = replace(parameter, of=owner)
 			attrs = [parameter.attr] if isinstance(parameter, ListFilter) else list(parameter.spellings) if isinstance(parameter, ListSort) else []
 			if isinstance(parameter, ListSort) and parameter.default is not None and parameter.default not in parameter.spellings:
 				raise ValueError(f"{name}: a list sort's default is one of its attributes")
 			if isinstance(parameter, ListFilter) and parameter.operator not in LIST_OPERATORS:
 				raise ValueError(f"{name}: a list filter's operator is one of {', '.join(LIST_OPERATORS)}")
+			if isinstance(parameter, ListFilter) and parameter.absent not in (None, "omit", "null"):
+				raise ValueError(f"{name}: an absent filter is left out (omit) or null")
 			if isinstance(parameter, ListPage) and parameter.part not in ("number", "size"):
 				raise ValueError(f"{name}: a list page parameter is its number or its size")
 			for attr in attrs:
-				if model.lookup(self.rows, attr) is None:
-					raise ValueError(f"{name}: no attribute {attr} on {self.rows}")
+				slot = model.lookup(owner, attr)
+				if slot is None:
+					raise ValueError(f"{name}: no attribute {attr} on {owner}")
+				if isinstance(parameter, ListFilter) and parameter.operator in RANGE_OPERATORS:
+					kind = model.resolveType(slot.type, slot.ann)
+					if kind.builtin not in RANGE_TYPES or isMulti(model, slot):
+						raise ValueError(f"{name}: a range filter needs one date, date-time or numeric value on {owner}.{attr}")
 		if len(kinds.get(ListSort, [])) > 1 or len(kinds.get(ListDirection, [])) > 1 or kinds.get(ListDirection) and not kinds.get(ListSort):
 			raise ValueError("a list read has at most one sort parameter, and a direction only with it")
 		if len(kinds.get(ListSearch, [])) > 1:
@@ -148,8 +172,8 @@ class ListRead:
 		parts = [parameter.part for parameter in self.parameters.values() if isinstance(parameter, ListPage)]
 		if len(parts) != len(set(parts)):
 			raise ValueError("a list read has at most one page number and one page size")
-		read = ListRead(self.rows, self.bindings, self.request, self.parameters, self.total, self.absent)
-		read.input = ViewInput("query", self.rows, keys[0], many=True)
+		read = ListRead(self.rows, self.bindings, self.request, parameters, self.total, self.absent)
+		read.input = ViewInput("query", self.rows, key, many=True)
 		return read
 
 
@@ -158,6 +182,14 @@ class ListRead:
 # OPERATIONS
 #
 # -----------------------------------------------------------------------------
+
+
+def sourceKey(model: Model, owner: str) -> str | None:
+	"""The type's single declared key, or none."""
+	if model.get(owner) is None:
+		return None
+	keys = [name for name, attr in model.entityAttrs(owner).items() if annotation(attr.ann, "key") is True]
+	return keys[0] if len(keys) == 1 else None
 
 
 def readSelection(model: Model, selects: dict[str, str | dict]) -> dict[tuple[str, str], frozenset[str]]:

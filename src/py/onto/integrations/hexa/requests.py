@@ -58,24 +58,35 @@ def templateFill(item: object, name: str, value: object) -> object:
 	return item
 
 
-def templateFillMany(item: object, values: dict, absent: str = "omit") -> object:
+def templateFillMany(item: object, values: dict, absent: str, parameters: dict) -> object:
 	"""A list read's template part with its parameters' values (spec-09 "List reads"): `"{name}"` is the value, `{name}`
 	in a longer string its text; a part whose placeholders are all absent is left out (`ABSENT`), or null."""
 	if isinstance(item, str):
 		names = RE_PLACEHOLDER.findall(item)
 		if names and not any(name in values for name in names):
+			if len(names) == 1 and item == "{" + names[0] + "}":
+				absent = getattr(parameters.get(names[0]), "absent", None) or absent
 			return None if absent == "null" else ABSENT
 		if len(names) == 1 and item == "{" + names[0] + "}":
 			return values[names[0]]
 		return RE_PLACEHOLDER.sub(lambda match: valueText(values[match[1]]) if match[1] in values else match[0], item)
 	if isinstance(item, dict):
-		filled = {key: templateFillMany(entry, values, absent) for key, entry in item.items()}
+		filled = {key: templateFillMany(entry, values, absent, parameters) for key, entry in item.items()}
 		kept = {key: entry for key, entry in filled.items() if entry is not ABSENT}
 		return ABSENT if item and not kept else kept
 	if isinstance(item, list):
-		kept = [entry for entry in (templateFillMany(entry, values, absent) for entry in item) if entry is not ABSENT]
+		kept = [entry for entry in (templateFillMany(entry, values, absent, parameters) for entry in item) if entry is not ABSENT]
 		return ABSENT if item and not kept else kept
 	return item
+
+
+def templateStrings(item: object):
+	"""String leaves in the positions a request template can fill."""
+	if isinstance(item, str):
+		yield item
+	elif isinstance(item, (list, dict)):
+		for entry in item.values() if isinstance(item, dict) else item:
+			yield from templateStrings(entry)
 
 
 # -----------------------------------------------------------------------------
@@ -87,9 +98,11 @@ def templateFillMany(item: object, values: dict, absent: str = "omit") -> object
 
 def listRequestFor(read, values: dict) -> dict:
 	"""A list read's `RequestSend` request for its parameters' values, leaving out what no value fills."""
+	values = {name: templateFill(spelling, "value", value) if (spelling := getattr(read.parameters.get(name), "spelling", None)) is not None else value
+		for name, value in values.items()}
 	request = {}
 	for key, item in requestTemplate(read).items():
-		filled = item if key in ("method", "path", "api") else templateFillMany(item, values, read.absent)
+		filled = item if key in ("method", "path", "api") else templateFillMany(item, values, read.absent, read.parameters)
 		if filled is not ABSENT:
 			request[key] = filled
 	return request
@@ -102,9 +115,23 @@ def checkListRequest(step: str, read) -> None:
 	if (not isinstance(path, str) or not path.startswith("/") or re.search(r"[{}]", path) or set(template) - set(REQUEST_KEYS)
 		or template.get("method", "GET") not in METHODS or not isinstance(template.get("api", ""), str)):
 		raise ValueError(f"{step}: a list read's request is {{method?, path, api?, query?, headers?, body?}}, its path starting with / without placeholders")
-	unknown = sorted(set(RE_PLACEHOLDER.findall(json.dumps(template))) - set(read.parameters))
+	encoded = json.dumps(template)
+	names = RE_PLACEHOLDER.findall(encoded)
+	unknown = sorted(set(names) - set(read.parameters))
 	if unknown:
 		raise ValueError(f"{step}: no list parameter {', '.join(unknown)}")
+	strings = list(templateStrings([template[key] for key in ("body", "query", "headers") if key in template]))
+	for name, parameter in read.parameters.items():
+		spelling = getattr(parameter, "spelling", None)
+		if spelling is None and getattr(parameter, "absent", None) is None:
+			continue
+		if spelling is not None:
+			spelled = json.dumps(spelling, allow_nan=False)
+			if set(RE_PLACEHOLDER.findall(spelled)) != {"value"} or not any("{value}" in part for part in templateStrings(spelling)):
+				raise ValueError(f"{step}: {name}'s filter spelling takes only {{value}}")
+		token = "{" + name + "}"
+		if token not in strings or names.count(name) != strings.count(token):
+			raise ValueError(f"{step}: a filter with spelling or absence override fills a whole value: {token}")
 
 
 def requestTemplate(read: ViewRead) -> dict:

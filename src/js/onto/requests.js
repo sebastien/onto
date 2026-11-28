@@ -41,19 +41,22 @@ function templateFill(item, name, value) {
  * A list read's template part with its parameters' values (spec-09 "List reads"): `"{name}"` is the value, `{name}` in
  * a longer string its text; a part whose placeholders are all absent is left out (`ABSENT`), or null.
  */
-function templateFillMany(item, values, absent = "omit") {
+function templateFillMany(item, values, absent, parameters) {
 	if (typeof item === "string") {
 		const names = [...item.matchAll(RE_PLACEHOLDER)].map(match => match[1]);
-		if (names.length && !names.some(name => Object.hasOwn(values, name))) return absent === "null" ? null : ABSENT;
+		if (names.length && !names.some(name => Object.hasOwn(values, name))) {
+			if (names.length === 1 && item === `{${names[0]}}`) absent = parameters[names[0]]?.absent ?? absent;
+			return absent === "null" ? null : ABSENT;
+		}
 		if (names.length === 1 && item === `{${names[0]}}`) return values[names[0]];
 		return item.replace(RE_PLACEHOLDER, (match, name) => Object.hasOwn(values, name) ? valueText(values[name]) : match);
 	}
 	if (Array.isArray(item)) {
-		const kept = item.map(entry => templateFillMany(entry, values, absent)).filter(entry => entry !== ABSENT);
+		const kept = item.map(entry => templateFillMany(entry, values, absent, parameters)).filter(entry => entry !== ABSENT);
 		return item.length && !kept.length ? ABSENT : kept;
 	}
 	if (item && typeof item === "object") {
-		const kept = Object.entries(item).map(([key, entry]) => [key, templateFillMany(entry, values, absent)]).filter(([, entry]) => entry !== ABSENT);
+		const kept = Object.entries(item).map(([key, entry]) => [key, templateFillMany(entry, values, absent, parameters)]).filter(([, entry]) => entry !== ABSENT);
 		return Object.keys(item).length && !kept.length ? ABSENT : Object.fromEntries(kept);
 	}
 	return item;
@@ -80,9 +83,14 @@ export function requestFor(read, value) {
 
 /** A list read's `RequestSend` request for its parameters' values, leaving out what no value fills. */
 export function listRequestFor(read, values) {
+	const parameters = read.list?.parameters ?? {};
+	values = Object.fromEntries(Object.entries(values).map(([name, value]) => {
+		const spelling = parameters[name]?.spelling;
+		return [name, spelling === undefined ? value : templateFill(spelling, "value", value)];
+	}));
 	const request = {};
 	for (const [key, item] of Object.entries(requestTemplate(read))) {
-		const filled = ["method", "path", "api"].includes(key) ? item : templateFillMany(item, values, read.list?.absent);
+		const filled = ["method", "path", "api"].includes(key) ? item : templateFillMany(item, values, read.list?.absent, parameters);
 		if (filled !== ABSENT) request[key] = filled;
 	}
 	return request;
