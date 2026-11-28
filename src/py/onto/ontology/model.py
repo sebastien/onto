@@ -365,6 +365,17 @@ class Model:
 		self.defaultCounts = header.get("rel", "*:*")
 		self.lookupInProgress: set[str] = set()
 		self.extensionsByTarget: dict[str, list[Decl]] | None = None
+		# NOTE: Lineages and verbs are asked for over and over (planning a view matches each mapping line against each
+		# field); like `index`, they are computed once from the declarations the model was built from.
+		self.lineages: dict[str, tuple[str, ...]] = {}
+		self.ancestors: dict[str, frozenset[str]] = {}
+		self.relationsByVerb: dict[str, list[Decl]] | None = None
+		self.verbsFrom: dict[tuple[str, str], tuple[tuple[Decl, bool], ...]] = {}
+		self.attrsOf: dict[str, dict[str, Attr]] = {}
+		self.facetsFor: dict[str, dict[str, Decl]] = {}
+		self.lookups: dict[tuple[str, str], Attr | None] = {}
+		# Fields of rooted views by `(owner, member, target, endpoint)`, which `fieldFor` resolves.
+		self.viewFieldCache: dict[tuple, object] = {}
 
 	def get(self, path: str | None) -> Decl | None:
 		"""Find declaration `path`, or return None when absent."""
@@ -407,6 +418,12 @@ class Model:
 
 	def lineage(self, path: str) -> list[str]:
 		"""Entity `path` and its bases, nearest first; an association is its own lineage."""
+		chain = self.lineages.get(path)
+		if chain is None:
+			chain = self.lineages[path] = tuple(self.computeLineage(path))
+		return list(chain)
+
+	def computeLineage(self, path: str) -> list[str]:
 		if isAssociation(self.get(path)):
 			return [path]
 		chain: list[str] = []
@@ -421,15 +438,20 @@ class Model:
 
 	def isA(self, path: str, ancestor: str) -> bool:
 		"""Whether `path` is `ancestor` or specializes it."""
-		return ancestor in self.lineage(path)
+		known = self.ancestors.get(path)
+		if known is None:
+			known = self.ancestors[path] = frozenset(self.lineage(path))
+		return ancestor in known
 
 	def entityAttrs(self, path: str) -> dict[str, Attr]:
 		"""Attributes of entity `path` by name, including inherited ones."""
-		attrs: dict[str, Attr] = {}
-		for entity in reversed(self.lineage(path)):
-			for attr in self.index[entity].attrs:
-				attrs[attr.name] = attr
-		return attrs
+		attrs = self.attrsOf.get(path)
+		if attrs is None:
+			attrs = self.attrsOf[path] = {}
+			for entity in reversed(self.lineage(path)):
+				for attr in self.index[entity].attrs:
+					attrs[attr.name] = attr
+		return dict(attrs)
 
 	def ownNames(self, path: str) -> set[str]:
 		"""Attribute and role names of `path`, which facet names must not shadow."""
@@ -446,11 +468,13 @@ class Model:
 
 	def facets(self, path: str) -> dict[str, Decl]:
 		"""Facets applicable to `path` (including inherited ones), by addressing name."""
-		facets: dict[str, Decl] = {}
-		for entity in reversed(self.lineage(path)):
-			for facet in self.facetsOf(entity):
-				facets[lastSegment(facet.path)] = facet
-		return facets
+		facets = self.facetsFor.get(path)
+		if facets is None:
+			facets = self.facetsFor[path] = {}
+			for entity in reversed(self.lineage(path)):
+				for facet in self.facetsOf(entity):
+					facets[lastSegment(facet.path)] = facet
+		return dict(facets)
 
 	def facetOf(self, ownerPath: str, attrPath: str) -> Decl | None:
 		"""The facet that `attrPath` goes through on `ownerPath`, if any."""
@@ -461,15 +485,22 @@ class Model:
 
 	def lookup(self, ownerPath: str, attrPath: str) -> Attr | None:
 		"""Attribute `attrPath` of `ownerPath`, through facets and structures; roles act as attributes."""
-		# NOTE: A structure reached through attribute reuse may lead back here (`A P.A.X`): the guard stops it.
+		# NOTE: A structure reached through attribute reuse may lead back here (`A P.A.X`): the guard stops it. Only a
+		# lookup started outside any other is kept: one inside may have met the guard.
+		outermost = not self.lookupInProgress
+		if outermost and (ownerPath, attrPath) in self.lookups:
+			return self.lookups[ownerPath, attrPath]
 		key = f"{ownerPath}.{attrPath}"
 		if key in self.lookupInProgress:
 			return None
 		self.lookupInProgress.add(key)
 		try:
-			return self.lookupAttributePath(ownerPath, attrPath)
+			found = self.lookupAttributePath(ownerPath, attrPath)
 		finally:
 			self.lookupInProgress.discard(key)
+		if outermost:
+			self.lookups[ownerPath, attrPath] = found
+		return found
 
 	def lookupAttributePath(self, ownerPath: str, attrPath: str) -> Attr | None:
 		attrPath = unkeyed(attrPath)
@@ -644,16 +675,24 @@ class Model:
 
 	def verbs(self, path: str, verb: str) -> list[tuple[Decl, bool]]:
 		"""Binary relations usable from `path` with `verb` → `(relation, inverse)` pairs."""
-		found: list[tuple[Decl, bool]] = []
-		lineage = self.lineage(path)
-		for decl in self.ontology.decls:
-			if decl.kind != "relation" or not decl.arrow:
-				continue
-			if decl.arrow.verb == verb and decl.participants[0].type in lineage:
-				found.append((decl, False))
-			elif decl.arrow.inverse == verb and decl.participants[1].type in lineage:
-				found.append((decl, True))
-		return found
+		found = self.verbsFrom.get((path, verb))
+		if found is None:
+			if self.relationsByVerb is None:
+				# Binary relations by each of their verbs, in declaration order.
+				self.relationsByVerb = {}
+				for decl in self.ontology.decls:
+					if decl.kind == "relation" and decl.arrow:
+						for name in dict.fromkeys((decl.arrow.verb, decl.arrow.inverse)):
+							if name:
+								self.relationsByVerb.setdefault(name, []).append(decl)
+			pairs: list[tuple[Decl, bool]] = []
+			for decl in self.relationsByVerb.get(verb, ()):
+				if decl.arrow.verb == verb and self.isA(path, decl.participants[0].type):
+					pairs.append((decl, False))
+				elif decl.arrow.inverse == verb and self.isA(path, decl.participants[1].type):
+					pairs.append((decl, True))
+			found = self.verbsFrom[path, verb] = tuple(pairs)
+		return list(found)
 
 
 # -----------------------------------------------------------------------------

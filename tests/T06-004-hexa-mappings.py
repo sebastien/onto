@@ -37,7 +37,7 @@ REFERENTIAL = loadReferential([FINANCE, EXCHANGE], [Source("market-ids.ref", spe
 BINDING = loadBinding(EXCHANGE, Source("exchange.bind", specExample("spec-04-mapping", 2)))
 MAPPING = loadMapping(EXCHANGE, FINANCE, Source("exchange-finance.map", specExample("spec-04-mapping", 5)), libraries=[MARKETS], referentials=[REFERENTIAL])
 FEED = json.loads(specExample("spec-04-mapping", 0, "json"))
-TREE = json.loads(specExample("spec-06-hexa", 1, "json"))
+TREE = json.loads(specExample("spec-06-hexa", 2, "json"))
 SRC = "feed:instruments/2026-11-10"
 FREQUENCIES = {"1": "Monthly", "3": "Quarterly", "6": "Biannually", "12": "Yearly"}
 IMPLEMENTATIONS = {

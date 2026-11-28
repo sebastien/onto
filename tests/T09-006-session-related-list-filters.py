@@ -90,7 +90,7 @@ Application -isAssignedTo/hasAssignment-> Person
   lifecycle: Lifecycle = previous <- Application
   lifecycle.Status
 """.lstrip())], [CRM])
-MAPPING = loadMapping(CRM, APP, Source("applications.map", """
+MAPPING_TEXT = """
 @mapping Crm -> App
 Application -> Application
   Name <- Name
@@ -109,7 +109,8 @@ Deal -> Deal
   Due <- Due
 
 Staff -> Person
-""".lstrip()))
+""".lstrip()
+MAPPING = loadMapping(CRM, APP, Source("applications.map", MAPPING_TEXT))
 BINDING_TEXT = """
 @binding Crm format=json
 Application <- rows[*] {id=id}
@@ -141,7 +142,7 @@ def adviser(key: int, origin="Crm") -> dict:
 	return {"ref": sourceQualifiedHandle("App/Person", origin, "Staff", key)}
 
 
-def applications(*, detail=False, of="Deal"):
+def applications(*, detail=False, of="Deal", mapping=MAPPING):
 	binding = loadBinding(CRM, Source("list.bind", BINDING_TEXT.replace("  Deals <- ref(Deal, deals[*].id)\n", "") if detail else BINDING_TEXT))
 	read = ListRead("Crm/Application", [binding],
 		{"method": "POST", "path": "/applications", "body": {"provider": "{provider}", "state": "{state}", "dueFrom": "{dueFrom}",
@@ -172,7 +173,7 @@ def applications(*, detail=False, of="Deal"):
 	access = SimpleNamespace(rootHandle=lambda _input, key, _kind: str(key), rootValue=rootValue)
 	reads = {"detail": ViewRead(ViewInput("id", "Crm/Application", "Id"), [loadBinding(CRM, Source("detail.bind", BINDING_TEXT))],
 		request={"path": "/applications/{id}"})} if detail else {}
-	operator = HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, reads, access,
+	operator = HexaViewOperator(HexaMappingOperator(CRM, APP), mapping, reads, access,
 		operations={"RequestSend": send}, lists={"applications": read})
 	return operator, requests
 
@@ -187,6 +188,14 @@ def testPredicatesOnOnePopulationMatchTheSameRelatedRow() -> None:
 		{"field": "Lifecycle.Status", "eq": "Current"}, {"field": "Deal.Due", "gte": "2026-12-01"})
 	assert requests[0]["body"] == {"provider": "Bank", "state": "Settled", "status": "Current", "dueFrom": "2026-12-01", "page": 0, "size": 1}
 	assert ([row["key"] for row in result["rows"]], result["total"], result["next"]) == (["b"], 1, None)
+
+
+def testAConditionedRelatedFieldFiltersThroughItsOwnVocabulary() -> None:
+	mapping = loadMapping(CRM, APP, Source("applications.map", MAPPING_TEXT.replace("  State <- State\n", "  State <- State {when=State:Settled}\n")))
+	operator, requests = applications(mapping=mapping)
+	result = report(operator, {"field": "Deal.State", "eq": "Settled"}, {"field": "Deal.Provider", "eq": "Bank"})
+	assert requests[-1]["body"]["state"] == "Settled"
+	assert [row["key"] for row in result["rows"]] == ["b"]
 
 
 def testAReferenceFiltersByItsSourceKey() -> None:

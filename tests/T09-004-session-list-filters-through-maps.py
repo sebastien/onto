@@ -85,14 +85,15 @@ ONE = ListRead(BOTH.rows, BOTH.bindings, {**BOTH.request, "body": {key: value fo
 	{"plan": ListFilter("Plan", "eq"), **PAGES}, total="count")
 
 
-def mapping(lines: str = LINES, maps: str = TOLERANCES):
+def mapping(lines: str = LINES, maps: str = TOLERANCES, ontologies=None):
 	text = specExample("spec-09-sessions", 1).replace("@mapping Crm -> Finance\n", "@mapping Crm -> Finance\n@use Dimensions as D\n" + maps, 1)
-	return loadMapping(CRM, FINANCE, Source("crm-finance.map", text.replace("  Name.Surname <- FamilyName", "  Name.Surname <- FamilyName" + lines.rstrip("\n"), 1)))
+	return loadMapping(CRM, FINANCE, Source("crm-finance.map", text.replace("  Name.Surname <- FamilyName", "  Name.Surname <- FamilyName" + lines.rstrip("\n"), 1)),
+		ontologies=ontologies)
 
 
-def lister(read: ListRead = BOTH, lines: str = LINES, maps: str = TOLERANCES):
+def lister(read: ListRead = BOTH, lines: str = LINES, maps: str = TOLERANCES, *, ontologies=None):
 	"""A session operator over a contact search filtering by plan, recording the requests it sends."""
-	crmFinance = mapping(lines, maps)
+	crmFinance = mapping(lines, maps, ontologies)
 	store = StoreOperator([FINANCE], [crmFinance], [])
 	observations, requests = ObservationStore(store.bundle(store.load([Source("adviser-app.store", STORE)])), FINANCE, authorize), []
 
@@ -106,7 +107,7 @@ def lister(read: ListRead = BOTH, lines: str = LINES, maps: str = TOLERANCES):
 	access = SimpleNamespace(rootHandle=lambda key, value, kind: sourceQualifiedHandle(kind, "Crm", "Contact", value),
 		fetch=lambda step, value: ViewDocument(next(row for row in CONTACTS if row["id"] == value), f"crm:contacts/{value}"),
 		storeRead=lambda body: observations.stateMany(USER, body), storeAppend=lambda partition, body: observations.append(USER, partition, body))
-	operator = SessionViewOperator(HexaMappingOperator(CRM, FINANCE), crmFinance,
+	operator = SessionViewOperator(HexaMappingOperator(CRM, FINANCE, ontologies=ontologies), crmFinance,
 		{"contact": ViewRead(ViewInput("contactId", "Crm/Contact", "Id"), [CONTACT_BINDING])}, access, observations.bundle, SCOPE,
 		operations={"RequestSend": send}, lists={"search": read})
 	return operator, requests
@@ -150,6 +151,15 @@ def testAMembershipFiltersByAllTheirSourceValues() -> None:
 	assert requests[-1]["body"]["plans"] == ["Starter", "Basic", "Standard"]
 
 
+def testMappedPredicatesCannotOverwriteTheSameParameter() -> None:
+	operator, requests = lister()
+	predicates = [{"field": TOLERANCE, "eq": "Medium"}, {"field": TOLERANCE, "in": ["Low", "Medium"]}]
+	for ordered in (predicates, predicates[::-1]):
+		with pytest.raises(ValueError, match="Session.Unfilterable: .* fills the same parameter more than once"):
+			report(operator, {"filter": {"and": ordered}})
+	assert requests == []
+
+
 def testAnEqualityOnlyListReadTakesTheValuesWithOneSourceValue() -> None:
 	operator, requests = lister(ONE)
 	assert operator.listQueries["ClientPlans"]["filters"][TOLERANCE] == {"eq": {"parameter": "plan", "values": {"Medium": "Standard"}}}
@@ -159,6 +169,26 @@ def testAnEqualityOnlyListReadTakesTheValuesWithOneSourceValue() -> None:
 		report(operator, {"filter": {"field": TOLERANCE, "eq": "Low"}})
 	with pytest.raises(ValueError, match="Session.Unfilterable"):
 		report(operator, {"filter": {"field": TOLERANCE, "in": ["Medium"]}})
+
+
+@pytest.mark.parametrize(("read", "admitted"), [(ONE, "Starter|Basic"), (BOTH, "Closed")], ids=["eq-only", "no-source-values"])
+def testUnusableMappedFiltersAreNotAdvertised(read: ListRead, admitted: str) -> None:
+	lines = f"\n  [Investor] {{when=Plan}}\n  Investor.RiskTolerance <- Tolerance(Plan) {{when=Plan:{admitted}}}\n"
+	operator, requests = lister(read, lines=lines)
+	with pytest.raises(ValueError, match="Session.Unfilterable: .* cannot filter .* by eq"):
+		report(operator, {"filter": {"field": TOLERANCE, "eq": "Low"}})
+	assert TOLERANCE not in sessionBundle(operator)["views"]["ClientPlans"]["list"]["filters"]
+	assert requests == []
+
+
+def testAnImportedValueMapUsesTheSameTableForFilteringAndMapping() -> None:
+	plans = loadOntology([Source("plans.onto", "@ontology Plans\nPlan = Starter|Basic|Standard|Premium|Private|Closed\nRisk = Low|Medium|High\n"
+		+ TOLERANCES.replace("D/RiskTolerance", "Risk"))])
+	operator, requests = lister(lines=LINES.replace("Tolerance(Plan)", "P/Tolerance(Plan)"), maps="@use Plans as P\n", ontologies=[plans])
+	result = report(operator, {"filter": {"field": TOLERANCE, "eq": "Low"}})
+	assert requests[-1]["body"]["plans"] == ["Starter", "Basic"]
+	assert keys(result) == ["c-1", "c-2"]
+	assert {fact["value"] for fact in result["facts"] if fact["field"] == TOLERANCE} == {"Low"}
 
 
 def testAOneToOneMapKeepsOneSourceValueEach() -> None:

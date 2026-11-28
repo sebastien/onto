@@ -35,7 +35,7 @@ BINDING = loadBinding(EXCHANGE, Source("exchange.bind", TEXT))
 SHEET_BINDING = loadBinding(SHEET, Source("sheet.bind", specExample("spec-04-mapping", 9)))
 SHEET_MAPPING = loadMapping(FINANCE, SHEET, Source("finance-sheet.map", specExample("spec-04-mapping", 8)))
 FEED = json.loads(specExample("spec-04-mapping", 0, "json"))
-WRITTEN_BOND = json.loads(specExample("spec-06-hexa", 3, "json"))
+WRITTEN_BOND = json.loads(specExample("spec-06-hexa", 4, "json"))
 INVENTORY = inventoryFromDocuments([FEED])
 CLOCK = {"ClockRead": lambda context: "2026-11-12"}
 

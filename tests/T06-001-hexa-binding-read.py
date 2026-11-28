@@ -33,7 +33,7 @@ SHEET_BINDING = loadBinding(SHEET, Source("sheet.bind", specExample("spec-04-map
 FEED = json.loads(specExample("spec-04-mapping", 0, "json"))
 SRC = "feed:instruments/2026-11-10"
 CLOCK = {"ClockRead": lambda context: "2026-11-11T09:00:00Z"}
-DIVIDEND_RECORD = json.loads(specExample("spec-06-hexa", 0, "json"))
+DIVIDEND_RECORD = json.loads(specExample("spec-06-hexa", 1, "json"))
 
 
 def read(ops, binding, documents, env=None):

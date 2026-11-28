@@ -230,6 +230,78 @@ an observation store:
   [Writing documents](#writing-documents), reverse mappings and operations, so
   that sessions write in browsers and on servers.
 
+### View reach
+
+`operator.reach(input, depth=4)` gives what views seeded by a source key can
+retrieve, before any view is written (`onto.view-reach/1`): the links worth
+following and the fields worth projecting, for the people and agents who write
+views. `input` is a `ViewInput`; with `many=True` it seeds list views, whose
+first read is the list read of the key's rows, and reach refuses a key without
+one. It is not a mapping scope's [reach](#reach).
+
+- **Roots.** The target types the key corresponds to: each target of the scope
+  lines for the key's type that `correspondenceTarget` resolves for it.
+- **Path views.** Reach plans *path views*: rooted views seeded by `input`
+  whose populations follow one chain of links from a root, as a view's lines
+  bind them ([Rooted views](spec-01-ontology.md#rooted-views)). From a
+  population of type `T`, it tries each link of `viewLinks(model, T)`: a binary
+  verb either way, an association role either way and a reference attribute
+  either way, each to its declared type or a type specialising it. A
+  population's fields are `viewFields(model, T)`: its attributes other than
+  references, the fields of its structured attributes and the attributes of
+  its facets, a contextual facet's aside. Both are in `onto.ontology.rooted`.
+- **Listed.** A link is listed when its hop has a supplier in its path view's
+  plan, and a field when its projection has one, each with the reads that
+  supply it, in catalogue order. A path view the operator rejects lists
+  nothing: one following two links that give a key two providers, for one.
+  Only the catalogue's reads supply: a session's store reads are not planned.
+- **Exploring.** Breadth first, at most `depth` links from a root. What a
+  population reaches depends on its type, the source row types behind it, the
+  read of its rows when it is reached backwards, and the discovery links
+  (`via`) followed to it: a population reached again with all four the same is
+  not explored again, since its links and fields would be the same. Only
+  discovery links change the reads a view may take, so the other links from a
+  population are planned together. Reach plans in memory and reads nothing.
+- **Result.** `{format, input, roots, links, fields}`. A link is
+  `{from, link, to, suppliers}`, its `link` as a view line writes it
+  (`-> issues`, `<- Payer`); `fields` gives each type reached its supplied
+  members and their suppliers. Types are written as plans write them, without
+  the target's namespace.
+- **Guarantee.** Each link and field listed is supplied in the plan of a path
+  view. A view combining several paths can still be rejected, or plan a field
+  through another read: reach guides authors, and a view's plan decides.
+
+For the [mapping example](spec-04-mapping.md#example)'s feed read in two
+steps, an issuer's holdings, which give its instruments without their class or
+name, then each instrument's own record:
+
+```python
+ISIN = ViewInput("isin", "Exchange/Instrument", "Isin")
+reads = {"Holdings": ViewRead(ViewInput("issuerId", "Exchange/Issuer", "Id"), [holdings], ISIN),
+	"Instrument": ViewRead(ISIN, [details])}
+operator.reach(ViewInput("issuerId", "Exchange/Issuer", "Id"), depth=1)
+```
+
+```json
+{
+  "format": "onto.view-reach/1",
+  "input": {"name": "issuerId", "path": "Exchange/Issuer", "attr": "Id"},
+  "roots": ["Company"],
+  "links": [
+    {"from": "Company", "link": "-> issues", "to": "Instrument", "suppliers": ["Holdings"]},
+    {"from": "Company", "link": "<- Payer", "to": "Dividend", "suppliers": ["Holdings"]}
+  ],
+  "fields": {
+    "Company": {"Code": ["Holdings"], "RegisteredName": ["Holdings"]},
+    "Dividend": {"Amount": ["Holdings"], "PayableDate": ["Holdings"]},
+    "Instrument": {"AssetClass": ["Instrument"], "Code": ["Holdings"], "Isin": ["Holdings"], "Name": ["Instrument"]}
+  }
+}
+```
+
+A bond's terms are not listed: the mapping writes them only for class `F`, and
+no one read gives both the class and the terms.
+
 ### Binding and mapping operators
 
 The integration lives in `src/py/onto/integrations/hexa/` and is optional:
@@ -321,7 +393,7 @@ log, report = ops.result(program, result)
 | `runs.py` | Previous output, stale slots, retractions, safeguards, approval |
 | `operations.py` | `HexaBindingOperator`, `HexaMappingOperator` and their functional forms |
 | `catalogue.py` | `ViewRead`, link resolution and each view's reachable read steps |
-| `views.py` | `HexaViewOperator`, supplier planning, execution and rooted view reports |
+| `views.py` | `HexaViewOperator`, supplier planning, execution, rooted view reports and view reach |
 | `requests.py` | Read request templates filled into `RequestSend` requests and provenance tokens |
 | `bundle.py` | `viewBundle`: compiled programs, model facts and resolved views as JSON for the JavaScript runtime |
 

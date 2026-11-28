@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 
 from ..text import annotation, isName, isPath
-from .model import Decl, Model, RE_ATTR_PATH, ViewPopulation, isAssociation, unkeyed
+from .model import Attr, Decl, Model, RE_ATTR_PATH, ResolvedType, ViewPopulation, isAssociation, unkeyed
 
 # -----------------------------------------------------------------------------
 #
@@ -83,6 +84,14 @@ def linkContext(relation: Decl, roles: tuple[str, str]) -> tuple[str, str, str] 
 
 def fieldFor(model: Model, owner: str, member: str, *, target: str | None = None, endpoint: str = "") -> Field:
 	"""Resolve a member, respecting a selected binary endpoint or a traversal's narrowed destination."""
+	key = (owner, member, target, endpoint)
+	found = model.viewFieldCache.get(key)
+	if found is None:
+		found = model.viewFieldCache[key] = resolveViewField(model, owner, member, target=target, endpoint=endpoint)
+	return found
+
+
+def resolveViewField(model: Model, owner: str, member: str, *, target: str | None = None, endpoint: str = "") -> Field:
 	short = lambda p: p.removeprefix(f"{model.ontology.namespace}/")
 	path = f"{short(owner)}.{member}" + (f".{short(target)}" if target else "")
 	if not RE_ATTR_PATH.fullmatch(member):
@@ -271,6 +280,75 @@ class RootedView:
 		return result
 
 
-__all__ = ["RootedView", "Field", "Hop", "Projection", "memberMatches"]
+def viewAttributes(model: Model, owner: str) -> Iterator[tuple[str, ResolvedType]]:
+	"""The leaf attributes of a population, including structured fields and non-contextual facet members."""
+	decl = model.get(owner)
+	attrs = model.entityAttrs(owner).values() if decl.kind == "entity" else decl.attrs
+
+	def leaves(prefix: str, attr: Attr, structs: tuple[str, ...] = ()) -> Iterator[tuple[str, ResolvedType]]:
+		member = prefix + attr.name
+		kind = model.resolveType(attr.type, attr.ann)
+		if kind.kind == "struct":
+			struct = model.structOf(attr.type)
+			# NOTE: A structure reached again through its own fields would never end.
+			if struct is not None and struct.path not in structs:
+				for item in struct.fields or []:
+					yield from leaves(member + ".", item, (*structs, struct.path))
+		else:
+			yield member, kind
+
+	for attr in attrs:
+		yield from leaves("", attr)
+	for name, facet in model.facets(owner).items():
+		if not annotation(facet.ann, "ctx"):
+			for attr in facet.attrs:
+				yield from leaves(f"{name}.", attr)
+
+
+def viewFields(model: Model, owner: str) -> list[str]:
+	"""The non-reference leaves a projection of `owner` can name without a context (spec-06 View reach)."""
+	return [member for member, kind in viewAttributes(model, owner) if kind.kind not in ("entity", "relation")]
+
+
+def viewLinks(model: Model, owner: str) -> list[tuple[str, str, str]]:
+	"""The links a population of `owner` can bind another population by, `(direction, member, type)` as a view line writes
+	them (spec-06 View reach): binary verbs either way, association roles and reference attributes either way, each to its
+	declared type or a type specialising it. Each resolves as a view's population line resolves it."""
+	lineage = model.lineage(owner)
+	found, forward = [], []
+	for decl in model.ontology.decls:
+		if decl.kind == "relation" and decl.arrow:
+			subject, target = decl.participants
+			if subject.type in lineage:
+				found.append(("->", decl.arrow.verb, target.type))
+			if target.type in lineage:
+				found.append(("<-", decl.arrow.verb, subject.type))
+		elif isAssociation(decl):
+			if decl.path == owner:
+				found += [("->", participant.role, participant.type) for participant in decl.participants]
+			found += [("<-", participant.role, decl.path) for participant in decl.participants if participant.type in lineage]
+		if decl.kind == "entity" or isAssociation(decl):
+			for member, kind in viewAttributes(model, decl.path):
+				if kind.kind in ("entity", "relation") and kind.path:
+					if kind.path in lineage:
+						found.append(("<-", member, decl.path))
+					if decl.path == owner:
+						forward.append(("->", member, kind.path))
+	types = [decl.path for decl in model.ontology.decls if decl.kind == "entity" or isAssociation(decl)]
+	links = []
+	for direction, member, declared in dict.fromkeys([*found, *forward]):
+		for kind in [declared, *(path for path in types if path != declared and model.isA(path, declared))]:
+			# NOTE: As `RootedView` binds `kind = parent -> member` (or `<- member`).
+			subject, other = (kind, owner) if direction == "<-" else (owner, kind)
+			try:
+				field = fieldFor(model, subject, member, endpoint=other)
+			except ValueError:
+				continue
+			if field.other and model.isA(other, field.other):
+				links.append((direction, member, kind))
+	return list(dict.fromkeys(links))
+
+
+__all__ = ["RootedView", "Field", "Hop", "Projection", "memberMatches", "viewFields", "viewLinks"]
 
 # EOF

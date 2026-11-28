@@ -347,9 +347,10 @@ has:
   them. The values of the type's key on the instances they bind are the rows'
   keys, in the order the bindings state them.
 - **Request.** `request`: a request template, as for reads, with a `{name}`
-  placeholder per parameter. A template member whose placeholders are all
-  absent is left out of the request, or is `null` when the list read's
-  `absent` is `null`, for an endpoint that requires every member (DEC0038).
+  placeholder per parameter. Placeholders go in values in `query`, `headers`
+  or `body`, not in object keys. A template member whose placeholders are all
+  absent is left out of the request, or is `null` when the list read's `absent`
+  is `null`, for an endpoint that requires every member (DEC0038).
 - **Parameters**, each one of:
 
   | Kind | Declares |
@@ -365,7 +366,8 @@ has:
   matching rows.
 - **Filter spelling.** `ListFilter` may give a JSON `spelling` for its
   `{value}`, such as `{"mode": "MoreThan", "value": "{value}"}`. The request
-  template takes the spelled parameter as a whole. With no value, that
+  template takes the spelled parameter as a whole; `{value}` goes in a
+  value of the spelling, not in an object key. With no value, that
   whole part is omitted or null, according to `absent`. A filter may
   override the read's `absent` for its own whole placeholder, for example
   to use an endpoint's default while other parameters are sent as null.
@@ -421,8 +423,10 @@ are the parameter's source type:
 - **Bounds.** A range bound uses the field's spec-02 observations encoding:
   an ISO date or date-time, or a decimal string. Only a plain path that
   preserves the order can be reversed for a range. When the mapping
-  converts a fixed `scale` or `unit`, the query uses the inverse factor;
-  the result must be an exact decimal in the source type. Currency and
+  converts a fixed `scale` or `unit`, the forward factor must have a
+  terminating decimal expansion: a conversion that can round, such as
+  months to years, does not offer bounds. The query uses the inverse factor,
+  and the result must be an exact decimal in the source type. Currency and
   period are not converted. A function, value map or literal does not
   reverse a bound. An invalid or inexact bound fails with
   `Session.Unfilterable`.
@@ -463,7 +467,7 @@ are the parameter's source type:
     without `in` then filters only by the values that have one.
   - A target value without source values fails the query,
     `Session.Unfilterable`. Such a field takes `eq` and `in` only, and does
-    not sort.
+    not sort. The query table omits an operator if no target value can use it.
 
   ```onto
   @map PolicyState Status -> Policy/Status

@@ -83,7 +83,7 @@ agent_nodes: {authoritative-specs: {role: guidance, core: true, topic: implement
       },
       "read-only-inspiration": {
         "title": "Preserve read-only source material",
-        "text": "Do not modify the original reference implementation at /home/sebastien/Workspace/AdviceLink/advicelink-scratchpad/2026-11-DataModel-V2/ or the stock-exchange inspiration model at /home/sebastien/Workspace/Recovery/repos/NZX/nzxcom-apis/src/py/nzxcomapis/model. Keep examples in specs and docs generic (for example Finance or Exchange), not specific to that exchange.",
+        "text": "Do not modify the original reference implementation or the stock-exchange inspiration model at /home/sebastien/Workspace/Recovery/repos/NZX/nzxcom-apis/src/py/nzxcomapis/model. Keep examples in specs and docs generic (for example Finance or Exchange), not specific to that exchange.",
         "children": [],
         "sources": [
           "identity==\"project:observations\" item=k-f1237e57e82228b98ed539d3f480584cc4775f2d08ddfa0a8b237ca062ab7c22"

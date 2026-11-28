@@ -24,19 +24,20 @@ from hexa.combinators import parallel, pipe, plan, validate
 from hexa.core import REGISTRY, member
 from hexa.runtime import run
 from hexa.shapes import Failure, SelectionRequest, codes, profile
-from ...conditions import conditionOutcome, conditionPaths
+from ...conditions import conditionOutcome, conditionPaths, testValues
+from ...expressions import Expression
 from ...functions.runtime import arithmetic, numeric
 from ...mapping.model import Mapping, MappingLine, MappingScope
 from ...mapping.operations import acceptedTypes, correspondenceScopes, correspondenceTarget, namedCorrespondenceScope
 from ...observations.model import Observations, activeHandles, canonicalNumber, observationStatus, timestampValue
 from ...observations.operations import mergeObservationLogs, observationsFromJson, observationsToJson, reconcileObservations, sourceToken
 from ...observations.rooted import Evidence, Witness, conflicted, inContext, roleValidity
-from ...ontology.model import Model, ViewInput, isSetValued, isSymmetric, unkeyed
-from ...ontology.rooted import Field, Hop, RootedView, fieldFor, memberMatches
+from ...ontology.model import Decl, Model, ResolvedType, ViewInput, ViewLine, ViewPopulation, isSetValued, isSymmetric, unkeyed
+from ...ontology.rooted import Field, Hop, RootedView, fieldFor, memberMatches, viewFields, viewLinks
 from ...text import FormatError, isName, isPath
-from ...mapping.reversal import Reverser
 from .catalogue import (
-	RANGE_OPERATORS, RANGE_TYPES, ListDirection, ListFilter, ListPage, ListRead, ListSearch, ListSort, ViewRead, planReadSteps, readLink, readSelection, sourceKey,
+	RANGE_OPERATORS, RANGE_TYPES, ListDirection, ListFilter, ListPage, ListRead, ListSearch, ListSort, ViewRead, followedLinks, planReadSteps, readLink, readSelection,
+	sourceKey,
 )
 from .compiler import SELF, MappingCompiler, isMulti
 from .operations import HexaBindingOperator, HexaMappingOperator
@@ -107,6 +108,11 @@ def segmentNeeds(segment) -> set[tuple[str, str]]:
 	return {(segment.owner, unkeyed(segment.key))}
 
 
+def calledValueMap(maps: dict[str, Decl], expr: Expression | None) -> Decl | None:
+	"""The value map a single-argument expression calls, if any."""
+	return maps.get(expr["call"]) if expr is not None and "call" in expr and len(expr["args"]) == 1 else None
+
+
 def lineValues(reader, line) -> frozenset | None:
 	"""The values a mapping line can give, as a filter compares them: a literal's own, a value map's targets; None for any."""
 	expr = line.expr
@@ -115,14 +121,9 @@ def lineValues(reader, line) -> frozenset | None:
 	for kind in ("text", "number", "boolean"):
 		if kind in expr:
 			return frozenset([expr[kind]])
-	if "call" in expr and len(expr["args"]) == 1 and (decl := reader.owner.calls.evaluator.maps.get(expr["call"])) is not None:
+	if (decl := calledValueMap(reader.owner.calls.evaluator.maps, expr)) is not None:
 		return frozenset(item.toValue for item in decl.mapLines if item.toValue is not None)
 	return None
-
-
-def isValueMap(reverser: Reverser, expr: dict | None) -> bool:
-	"""Whether a mapping line's expression is a call to a value map (`@map`) on one argument."""
-	return isinstance(expr, dict) and expr.get("call") in reverser.maps and len(expr["args"]) == 1
 
 
 def pathText(expr: dict | None) -> str | None:
@@ -131,8 +132,8 @@ def pathText(expr: dict | None) -> str | None:
 	return ".".join(steps) if steps and all(isinstance(step, str) for step in steps) else None
 
 
-def rangeReversal(source, target) -> dict | None:
-	"""A plain path's bound type and its inverse scale or unit factor, if it preserves order."""
+def rangeReversal(source: ResolvedType, target: ResolvedType) -> dict | None:
+	"""A plain path's bound type and inverse factor, if the forward conversion preserves exact comparisons."""
 	kind = target.builtin
 	if kind not in RANGE_TYPES or source.builtin != kind:
 		return None
@@ -152,7 +153,15 @@ def rangeReversal(source, target) -> dict | None:
 		factor = Fraction(units[b], units[a])
 	else:
 		factor = Fraction(1)
-	return {"type": kind, **({"factor": [str(factor.numerator), str(factor.denominator)]} if factor != 1 else {})}
+	if factor == 1:
+		return {"type": kind}
+	numerator, denominator = str(factor.numerator), str(factor.denominator)
+	# NOTE: A non-terminating forward factor (e.g. months to years) can round a projected value across a bound.
+	try:
+		arithmetic("divide", [denominator, numerator], exact=True)
+	except ValueError:
+		return None
+	return {"type": kind, "factor": [numerator, denominator]}
 
 
 def reverseBound(value: object, bound: dict) -> str:
@@ -172,13 +181,6 @@ def reverseBound(value: object, bound: dict) -> str:
 		numerator, denominator = bound["factor"]
 		return arithmetic("divide", [arithmetic("multiply", [value, numerator]), denominator], exact=True)
 	return value
-
-
-def testedValues(condition: dict, path: list) -> list[str] | None:
-	"""The values a condition lists for `path`, when it is a single test of that path for values; None otherwise."""
-	if condition.get("path") != path:
-		return None
-	return [condition["value"]] if "value" in condition else list(condition["values"]) if "values" in condition else None
 
 
 def readCode(reason: object):
@@ -317,7 +319,13 @@ class HexaViewOperator:
 				self.rowValues[step] = readSelection(self.sourceModel, read.selects or {})
 			except ValueError as error:
 				raise ValueError(f"{step}: {error}") from None
-		self.scopes = MappingCompiler(self.source, self.target, mapping, mapper.referential, mapper.libraries, mapper.implementations, mapper.ontologies).compile()
+		compiler = MappingCompiler(self.source, self.target, mapping, mapper.referential, mapper.libraries, mapper.implementations, mapper.ontologies)
+		self.valueMaps = compiler.calls.evaluator.maps
+		self.scopes = compiler.compile()
+		# The mapping lines by what they write, and what each needs and gives (`fieldCandidates`), computed once.
+		self.linesByMember: dict | None = None
+		self.linesByRelation: dict | None = None
+		self.fieldLinesCache, self.lineFactsCache, self.lineReferenceCache, self.lineOriginsCache = {}, {}, {}, {}
 		self.binder = HexaBindingOperator(self.source, mode=mapper.mode, libraries=mapper.libraries, implementations=mapper.implementations, ontologies=mapper.ontologies)
 		self.footprints, self.programs = {}, {}
 		for step, read in reads.items():
@@ -339,6 +347,8 @@ class HexaViewOperator:
 				raise ValueError(f"{name}: no root correspondence from {view.input.key} to {root}")
 			self.rootTargets[name] = target
 		links = {step: readLink(self.targetModel, self.inputTargets, step, read) for step, read in reads.items() if read.via is not None}
+		# The links along which reads discover keys, for the steps of views written later (`reach`).
+		self.links = links
 		self.steps = {}
 		for name, view in self.views.items():
 			try:
@@ -352,7 +362,7 @@ class HexaViewOperator:
 	# -- List views ---------------------------------------------------------------
 
 	def listQuery(self, name: str, view: RootedView, step: str) -> dict:
-		"""The list query's available filters and sorts, including how values reach the list read (spec-09)."""
+		"""Build the list view's query table: its filters and sorts and how they reach the list read (spec-09)."""
 		read = self.reads[step]
 		table = {"read": step, "filters": {}, "sorts": {}}
 		spellings = {key: spelling for spelling, key in view.defaults.items()}
@@ -374,7 +384,6 @@ class HexaViewOperator:
 					page["max"] = item.max
 		if page:
 			table["page"] = page
-		reverser = Reverser(self.mapping, self.source, self.target, self.mapper.libraries)
 		rootScopes = [scope for scope in correspondenceScopes(self.sourceModel, self.mapping, read.rows)
 			if scope.target == self.rootTargets[name] or self.targetModel.isA(self.rootTargets[name], scope.target)]
 		sources, matches, routes = {}, None, defaultdict(set)
@@ -419,8 +428,8 @@ class HexaViewOperator:
 			if (not root or field.other) and len(groups) != 1:
 				continue
 			lines = [line for group in groups for line in group]
-			source, values = self.fieldSource(reverser, read.rows, lines)
-			if source is None:
+			source, values = self.fieldSource(owner, lines)
+			if source is None or values == {}:
 				continue
 			spelling = spellings.get(key, key)
 			location = {"of": owner, "population": population} if not root else {}
@@ -462,45 +471,48 @@ class HexaViewOperator:
 				if "in" in filters:
 					filters["eq"] = filters["in"]
 				elif "eq" in filters:
-					filters["eq"]["values"] = {value: sources[0] for value, sources in values.items() if len(sources) == 1}
+					singletons = {value: sources[0] for value, sources in values.items() if len(sources) == 1}
+					if singletons:
+						filters["eq"]["values"] = singletons
+					else:
+						del filters["eq"]
 			if filters:
 				table["filters"][spelling] = filters
 		return table
 
-	def fieldSource(self, reverser: Reverser, rows: str, lines: list[MappingLine]) -> tuple[str | None, dict | None]:
+	def fieldSource(self, owner: str, lines: list[MappingLine]) -> tuple[str | None, dict | None]:
 		"""The source attribute a field's mapping lines read, and, unless one line passes its value unchanged, each target
-		value's source value, or source values when one stands for several; none for lines whose target value the
-		attribute alone does not give (spec-04 Reversal, spec-09 "Key queries")."""
+		value's source value or values; none if the attribute alone does not give the target value (spec-09 "Key queries")."""
 		literals = [line for line in lines if isinstance(line.expr, dict) and isinstance(line.expr.get("text"), str)]
 		readers = [line for line in lines if line not in literals]
 		if len(readers) > 1:
 			return None, None
 		reader = readers[0] if readers else None
-		mapped = reader is not None and isValueMap(reverser, reader.expr)
-		if reader is not None and reader.when is None and not literals and not mapped:
-			return pathText(reader.expr), None
+		expr = reader.expr if reader is not None else None
+		decl = calledValueMap(self.valueMaps, expr)
+		if reader is not None and reader.when is None and not literals and decl is None:
+			return pathText(expr), None
 		# NOTE: Repeated lines test one path, sharing no value, at most one without `when` (spec-04 Mappings): when that
 		# path is the attribute the field's line reads, or the literal lines alone test, its value alone gives the field's.
-		read = reader.expr["args"][0] if mapped else reader.expr if reader is not None else None
+		read = expr["args"][0] if decl is not None else expr
 		path = read.get("path") if isinstance(read, dict) else next((line.when.get("path") for line in literals if line.when), None)
 		source = pathText({"path": path}) if isinstance(path, list) else None
 		if source is None:
 			return None, None
-		listed = {id(line): testedValues(line.when, path) for line in lines if line.when is not None}
-		if any(values is None for values in listed.values()):
+		listed = {id(line): testValues(line.when) if line.when.get("path") == path else [] for line in lines if line.when is not None}
+		if not all(listed.values()):
 			return None, None
-		if mapped:
-			decl = reverser.maps[reader.expr["call"]]
+		if decl is not None:
 			if isSetValued(decl):
 				return None, None
 			forward = {item.fromValue: item.toValue for item in decl.mapLines}
 			domain = list(forward)
 		else:
 			# NOTE: A value passing unchanged, or given by a default literal, is one of the attribute's closed vocabulary.
-			forward, domain = None, self.sourceVocabulary(rows, source)
+			forward, domain = None, self.sourceVocabulary(owner, source)
 			if domain is None and (reader is not None or any(line.when is None for line in literals)):
 				return None, None
-		gives = lambda line, value: line.expr["text"] if line in literals else forward.get(value) if mapped else value
+		gives = lambda line, value: line.expr["text"] if line in literals else forward.get(value) if forward is not None else value
 		default = next((line for line in lines if line.when is None), None)
 		values: dict[str, list[str]] = {}
 		for value in dict.fromkeys([*(domain or []), *(item for items in listed.values() for item in items)]):
@@ -512,9 +524,9 @@ class HexaViewOperator:
 			return source, {target: sources[0] for target, sources in values.items()}
 		return source, values
 
-	def sourceVocabulary(self, rows: str, source: str) -> list[str] | None:
-		"""The values of the closed vocabulary attribute `source` of the source type `rows`; None for any other type."""
-		attr = self.sourceModel.lookupAttributePath(rows, source)
+	def sourceVocabulary(self, owner: str, source: str) -> list[str] | None:
+		"""The values of the closed vocabulary attribute `source` on its source type `owner`, if any."""
+		attr = self.sourceModel.lookupAttributePath(owner, source)
 		resolved = self.sourceModel.resolveType(attr.type, attr.ann) if attr is not None else None
 		return list(resolved.values or []) if resolved is not None and resolved.kind == "vocab" and not resolved.open else None
 
@@ -661,59 +673,123 @@ class HexaViewOperator:
 				return True
 		return False
 
-	def correspondences(self, view: RootedView, steps: dict, sources: dict | None = None) -> dict:
-		"""Find each field's supplying read and, when requested, its source row types and same-record links."""
-		fields = {projection.field for projection in view.selections.values()} | {h.field for path in view.paths.values() for h in path}
+	# -- Mapping lines by the fields they write ----------------------------------------
+
+	def linesIndexed(self) -> None:
+		"""Index the mapping lines once by what they write: each member path and its dotted prefixes (as `memberMatches`
+		reads a line's target), and each relation a line's verb resolves to, with its direction."""
+		if self.linesByMember is not None:
+			return
+		self.linesByMember, self.linesByRelation = defaultdict(list), defaultdict(list)
+		for s, reader in enumerate(self.scopes):
+			scope = reader.scope
+			for l, line in enumerate(scope.lines):
+				if line.candidate:
+					continue
+				if line.target:
+					parts = unkeyed(line.target).split(".")
+					for end in range(1, len(parts) + 1):
+						self.linesByMember[".".join(parts[:end])].append((s, l))
+				if line.verb:
+					# NOTE: `writesViewField` reads the first of a line's resolved relations with a field's path.
+					for relation, inverse in dict((r.path, (r, i)) for r, i in reversed(self.targetModel.verbs(scope.target, line.verb))).values():
+						self.linesByRelation[relation.path].append((s, l, relation, inverse))
+
+	def fieldLines(self, field: Field) -> list[tuple[int, int]]:
+		"""The mapping lines that write `field` (`writesViewField`), as `(scope, line)` positions in mapping order."""
+		found = self.fieldLinesCache.get(field)
+		if found is None:
+			self.linesIndexed()
+			if not field.relation:
+				found = [(s, l) for s, l in self.linesByMember.get(field.member, ())
+					if self.targetModel.isA(self.scopes[s].scope.target, field.owner)]
+			else:
+				found = [(s, l) for s, l, relation, inverse in self.linesByRelation.get(field.relation, ())
+					if self.targetModel.isA(self.scopes[s].scope.target, field.owner if relation.participants[int(inverse)].role == field.roles[0] else field.other)]
+			found = self.fieldLinesCache[field] = sorted(found)
+		return found
+
+	def lineFacts(self, s: int, l: int) -> tuple:
+		"""What a mapping line needs and gives, whatever field it writes: its subject row type, its conditions, the source
+		rows and members it requires, whether it maps its row itself, and the values it can give."""
+		key = (s, l)
+		facts = self.lineFactsCache.get(key)
+		if facts is None:
+			reader = self.scopes[s]
+			scope, line = reader.scope, reader.scope.lines[l]
+			guards = [scope.into, scope.present, scope.ctx, scope.valid]
+			# An update scope supplies claims on the referenced instance, not on the update row itself.
+			subjectType = reader.exprType(scope.into).path if scope.into else scope.source
+			conditions = tuple((reader, condition) for condition in (scope.when, line.when) if condition)
+			paths = [path for expr in [*guards, line.expr, *line.qualifiers.values()] for path in reader.paths(expr)]
+			paths += [path for _, condition in conditions for path in conditionPaths(condition) if path != SELF]
+			required = frozenset({(scope.source, "")} | {need for path in paths for part in reader.segments(path) for need in segmentNeeds(part)})
+			facts = self.lineFactsCache[key] = (subjectType, conditions, required, not scope.into and line.expr == {"path": SELF}, lineValues(reader, line))
+		return facts
+
+	def lineReference(self, s: int, l: int) -> tuple[str | None, str | None]:
+		"""A reference line's source row type behind the referenced instance, and the target type it translates to."""
+		key = (s, l)
+		if key not in self.lineReferenceCache:
+			reader = self.scopes[s]
+			scope, line = reader.scope, reader.scope.lines[l]
+			kind = reader.exprType(line.expr)
+			objectType = kind.path if kind and kind.kind in ("entity", "relation") else None
+			dest = line.asType
+			if self.mapping.isTargetType(objectType):
+				dest, objectType = objectType, None  # No source row stands behind an already-target reference.
+			elif not dest and objectType:
+				attr = self.targetModel.lookup(scope.target, line.target) if line.target else None
+				accepted = acceptedTypes(self.targetModel, scope.target, line.target or line.verb, attr)
+				# `{name=N}`: the target type of the scope it names, where several fit the receiver
+				dest = (namedCorrespondenceScope(reader.source, self.targetModel, self.mapping, objectType, line.name, accepted).target if line.name
+					else correspondenceTarget(reader.source, self.targetModel, self.mapping, objectType, accepted))
+			self.lineReferenceCache[key] = (objectType, dest)
+		return self.lineReferenceCache[key]
+
+	def lineOrigins(self, s: int) -> list[MappingScope]:
+		"""The scopes giving the handle a scope's claims are on: its own, or for an update scope, those of the instance it
+		updates, which named scopes can mint separately."""
+		if s not in self.lineOriginsCache:
+			reader = self.scopes[s]
+			scope = reader.scope
+			self.lineOriginsCache[s] = [scope] if not scope.into else [origin for origin in
+				correspondenceScopes(self.sourceModel, self.mapping, reader.exprType(scope.into).path) if origin.target == scope.target]
+		return self.lineOriginsCache[s]
+
+	def fieldCandidates(self, fields: set[Field]) -> tuple[dict, dict]:
+		"""Per field, the candidate rows of each mapping line writing it, `(a, b, required, conditions, same)`, and each
+		line's subject row type with the values it can give (None: any), for population filters."""
 		# A link whose relation has a context can also be written by both roles of the same mapped association.
 		roleFields = {f: tuple(fieldFor(self.targetModel, f.association[0], role) for role in f.association[1:])
 			for f in fields if f.association and f.association[1] != f.association[2]}
 		associationFields = {role for pair in roleFields.values() for role in pair}
 		written = fields | associationFields
-		inputs = defaultdict(list)
-		# Per field, each line's subject row type and the values it can give (None: any), for population filters.
-		produces = defaultdict(list)
+		lines = {f: self.fieldLines(f) for f in written}
+		# NOTE: A line one of the fields written with a reference matches gives every field it writes only the instances its
+		# reference translates to: a value field it also writes takes none of its rows.
+		referencing = {position for f in written if f.other for position in lines[f]}
+		inputs, produces = defaultdict(list), defaultdict(list)
 		# Named scopes can mint separate association handles even when their source and target types match.
 		rolesWritten = defaultdict(lambda: defaultdict(list))
-		for reader in self.scopes:
-			scope = reader.scope
-			guards = [scope.into, scope.present, scope.ctx, scope.valid]
-			# An update scope supplies claims on the referenced instance, not on the update row itself.
-			subjectType = reader.exprType(scope.into).path if scope.into else scope.source
-			origins = [scope]
-			if scope.into and associationFields:
-				origins = [origin for origin in correspondenceScopes(self.sourceModel, self.mapping, subjectType) if origin.target == scope.target]
-			for line in scope.lines:
-				if line.candidate:
+		writers = defaultdict(list)
+		for f in written:
+			for position in lines[f]:
+				writers[position].append(f)
+		for s, l in sorted(writers):
+			line = self.scopes[s].scope.lines[l]
+			subjectType, conditions, required, same, values = self.lineFacts(s, l)
+			objectType, dest = self.lineReference(s, l) if (s, l) in referencing else (None, None)
+			for f in writers[s, l]:
+				if (s, l) in referencing and not (dest and self.targetModel.isA(dest, f.owner if line.verb and line.verb != f.member else f.other)):
 					continue
-				matches = [f for f in written if writesViewField(self.targetModel, scope, line, f)]
-				if not matches:
-					continue
-				objectType, dest = None, None
-				if any(f.other for f in matches):
-					kind = reader.exprType(line.expr)
-					objectType = kind.path if kind and kind.kind in ("entity", "relation") else None
-					dest = line.asType
-					if self.mapping.isTargetType(objectType):
-						dest, objectType = objectType, None  # No source row stands behind an already-target reference.
-					elif not dest and objectType:
-						attr = self.targetModel.lookup(scope.target, line.target) if line.target else None
-						accepted = acceptedTypes(self.targetModel, scope.target, line.target or line.verb, attr)
-						# `{name=N}`: the target type of the scope it names, where several fit the receiver
-						dest = (namedCorrespondenceScope(reader.source, self.targetModel, self.mapping, objectType, line.name, accepted).target if line.name
-							else correspondenceTarget(reader.source, self.targetModel, self.mapping, objectType, accepted))
-					matches = [f for f in matches if dest and self.targetModel.isA(dest, f.owner if line.verb and line.verb != f.member else f.other)]
-				conditions = tuple((reader, condition) for condition in (scope.when, line.when) if condition)
-				paths = [path for expr in [*guards, line.expr, *line.qualifiers.values()] for path in reader.paths(expr)]
-				paths += [path for _, condition in conditions for path in conditionPaths(condition) if path != SELF]
-				required = {(scope.source, "")} | {need for path in paths for part in reader.segments(path) for need in segmentNeeds(part)}
-				for f in matches:
-					a, b = (objectType, subjectType) if line.verb and line.verb != f.member else (subjectType, objectType)
-					if f in fields:
-						inputs[f].append((a, b, required, conditions, not scope.into and line.expr == {"path": SELF}))
-						produces[f].append((subjectType, lineValues(reader, line)))
-					if f in associationFields:
-						for origin in origins:
-							rolesWritten[id(origin)][f].append((objectType, dest, required | {(origin.source, "")}, conditions))
+				a, b = (objectType, subjectType) if line.verb and line.verb != f.member else (subjectType, objectType)
+				if f in fields:
+					inputs[f].append((a, b, required, conditions, same))
+					produces[f].append((subjectType, values))
+				if f in associationFields:
+					for origin in self.lineOrigins(s):
+						rolesWritten[id(origin)][f].append((objectType, dest, required | {(origin.source, "")}, conditions))
 		for f, (owner, other) in roleFields.items():
 			directions = [(owner, other)]
 			if isSymmetric(self.targetModel.get(f.relation)):
@@ -723,6 +799,13 @@ class HexaViewOperator:
 					inputs[f].extend((a, b, ra | rb, ca + cb, False)
 						for a, ta, ra, ca in roles.get(start, ()) if self.targetModel.isA(ta, f.owner)
 						for b, tb, rb, cb in roles.get(end, ()) if self.targetModel.isA(tb, f.other))
+		return inputs, produces
+
+	def correspondences(self, view: RootedView, steps: dict, sources: dict | None = None, rows: dict | None = None) -> dict:
+		"""Find each field's supplying read and, when requested, its source row types and same-record links (`sources`),
+		and each population's source row types and the read of its rows (`rows`)."""
+		fields = {projection.field for projection in view.selections.values()} | {h.field for path in view.paths.values() for h in path}
+		inputs, produces = self.fieldCandidates(fields)
 
 		matches = {}
 		def admitted(step, candidates):
@@ -772,6 +855,8 @@ class HexaViewOperator:
 		for key, projection in view.selections.items():
 			alias = projection.population
 			register(key, [c for c in inputs[projection.field] if c[0] in rowTypes[alias]], rowReads[alias])
+		if rows is not None:
+			rows.update(types=rowTypes, reads=rowReads)
 		return matches
 
 	def passing(self, types: set, filters: list, produces: dict) -> set:
@@ -786,6 +871,160 @@ class HexaViewOperator:
 			types = {t for t in types if t is None or any((t == a or self.sourceModel.isA(t, a)) and (values is None or hop.test in values)
 				for a, values in lines)}
 		return types
+
+	# -- View reach ---------------------------------------------------------------
+
+	def reachRoots(self, input: ViewInput) -> list[str]:
+		"""The target types a source key corresponds to: each target of its scope lines that `correspondenceTarget`
+		resolves for it."""
+		roots = []
+		for target in sorted({scope.target for scope in correspondenceScopes(self.sourceModel, self.mapping, input.path)}):
+			try:
+				resolved = correspondenceTarget(self.sourceModel, self.targetModel, self.mapping, input.path, [target])
+			except ValueError:
+				continue
+			if resolved and self.targetModel.isA(resolved, target):
+				roots.append(target)
+		return roots
+
+	def reachPlan(self, input: ViewInput, populations: list[ViewPopulation], projections: list[ViewLine]) -> tuple | None:
+		"""Plan a path view in memory: its resolved view, each obligation's supplier, and each population's source row types
+		and the read of its rows; None when the operator would reject the view."""
+		decl = Decl("view", f"{self.target.namespace}/Reach", viewInput=input, viewPopulations=populations,
+			viewLines=projections)
+		try:
+			view = RootedView(self.targetModel, decl)
+			steps = planReadSteps(self.targetModel, view, self.reads, self.links)
+		except ValueError:
+			return None
+		rows = {}
+		matches = self.correspondences(view, steps, rows=rows)
+		return view, {key: entries[0]["supplier"] if entries else None for key, entries in matches.items()}, rows
+
+	def reach(self, input: ViewInput, depth: int = 4) -> dict:
+		"""What views seeded by `input` can retrieve, before any is written (`onto.view-reach/1`, spec-06 View reach): the
+		links and fields that path views, one chain of links from a root, are supplied by their plans."""
+		input.resolve(self.sourceModel)
+		if input.many and not any(isinstance(read, ListRead) and read.key == input.key for read in self.reads.values()):
+			raise ValueError(f"no list read of {input.path}")
+		model, short = self.targetModel, lambda path: path.removeprefix(self.target.namespace + "/")
+		order = {name: index for index, name in enumerate(self.reads)}
+		roots = self.reachRoots(input)
+		memberCache, linkCache = {}, {}
+
+		def fieldsOf(kind: str) -> list[str]:
+			if kind not in memberCache:
+				memberCache[kind] = viewFields(model, kind)
+			return memberCache[kind]
+
+		def linksFrom(kind: str) -> list[tuple[str, str, str]]:
+			if kind not in linkCache:
+				linkCache[kind] = viewLinks(model, kind)
+			return linkCache[kind]
+
+		viaRelations = {link.relation for link in self.links.values()}
+		viaRoles = {item for link in self.links.values() if link.association for item in (link.association,
+			(link.association[0], link.association[2], link.association[1]))}
+		viaAssociations = {association for association, _, _ in viaRoles}
+		links, fields = {}, {}
+
+		def note(table: dict, key, supplier: str) -> None:
+			suppliers = table.setdefault(key, [])
+			if supplier not in suppliers:
+				suppliers.append(supplier)
+				suppliers.sort(key=order.__getitem__)
+
+		def projections(alias: str, kind: str, every: bool) -> list[ViewLine]:
+			members = fieldsOf(kind)
+			return [ViewLine(alias, member=member) for member in (members if every else members[:1])]
+
+		def follows(chain: list[ViewPopulation], candidates: list[tuple], every: bool) -> list[tuple]:
+			"""Plan the candidate links from a path's last population together, each projecting one field or all; a group
+			the operator rejects is split, and a candidate rejected alone is dropped. Gives `(candidate, plan, alias)`."""
+			last = chain[-1]
+			children = [ViewPopulation(f"c{j}", kind, last.name, member, direction == "<-") for j, (direction, member, kind) in enumerate(candidates)]
+			lines = [line for child in children for line in projections(child.name, child.type, every)]
+			if not lines:
+				# A link itself can be the required default projection, even for a backwards traversal.
+				child = children[0]
+				subject, other = (child, last) if child.reverse else (last, child)
+				field = fieldFor(model, subject.type, child.via, endpoint=other.type)
+				lines = [ViewLine(subject.name, member=field.member, target=field.other if field.relation else None)]
+			planned = self.reachPlan(input, [*chain, *children], lines)
+			if planned is not None:
+				return [(candidate, planned, f"c{j}") for j, candidate in enumerate(candidates)]
+			if len(candidates) == 1:
+				return []
+			half = len(candidates) // 2
+			return follows(chain, candidates[:half], every) + follows(chain, candidates[half:], every)
+
+		def discovers(owner: str, candidate: tuple) -> bool:
+			"""Whether following a link can change the reads a view may take: a link a read discovers keys along, or a role
+			of an association such a link goes through."""
+			direction, member, kind = candidate
+			subject, other = (kind, owner) if direction == "<-" else (owner, kind)
+			field = fieldFor(model, subject, member, endpoint=other)
+			return field.relation in viaRelations or field.owner in viaAssociations
+
+		def state(view: RootedView, rows: dict, alias: str) -> tuple:
+			"""What a population reaches depends on its type, the source row types behind it, the read of its rows and the
+			discovery links followed to it."""
+			relations, roles = followedLinks(view.paths[alias])
+			return (view.populations[alias].type, frozenset(rows["types"][alias]), rows["reads"][alias],
+				frozenset(relations & viaRelations), frozenset(roles & viaRoles))
+
+		frontier, seen = [], set()
+		for root in roots:
+			chain = [ViewPopulation("p0", root)]
+			lines = projections("p0", root, True)
+			if not lines:
+				# Nothing to project at depth zero, but the root can still seed a path.
+				fields.setdefault(short(root), {})
+				frontier.append(chain)
+				continue
+			planned = self.reachPlan(input, chain, lines)
+			if planned is None:
+				continue
+			view, suppliers, rows = planned
+			fields.setdefault(short(root), {})
+			for member in fieldsOf(root):
+				if supplier := suppliers.get(f"p0.{member}"):
+					note(fields[short(root)], member, supplier)
+			if (key := state(view, rows, "p0")) not in seen:
+				seen.add(key)
+				frontier.append(chain)
+		for _ in range(depth):
+			following = []
+			for chain in frontier:
+				last = chain[-1]
+				candidates = linksFrom(last.type)
+				grouped = [candidate for candidate in candidates if not discovers(last.type, candidate)]
+				# NOTE: Only a discovery link changes the reads a view may take: the other links of a population cannot
+				# change each other's plans, and are planned together; the former each alone.
+				screened = (follows(chain, grouped, False) if grouped else []) + [found for candidate in candidates
+					if candidate not in grouped for found in follows(chain, [candidate], False)]
+				supplied = [candidate for candidate, (_, suppliers, _), alias in screened if suppliers.get(alias)]
+				planned = (follows(chain, [c for c in supplied if c in grouped], True) if any(c in grouped for c in supplied) else []) + \
+					[found for candidate in supplied if candidate not in grouped for found in follows(chain, [candidate], True)]
+				for (direction, member, kind), (view, suppliers, rows), alias in planned:
+					if not (supplier := suppliers.get(alias)):
+						continue
+					note(links, (short(last.type), f"{direction} {member}", short(kind)), supplier)
+					table = fields.setdefault(short(kind), {})
+					for field in fieldsOf(kind):
+						if found := suppliers.get(f"{alias}.{field}"):
+							note(table, field, found)
+					if (key := state(view, rows, alias)) not in seen:
+						seen.add(key)
+						following.append([*chain, ViewPopulation(f"p{len(chain)}", kind, last.name, member, direction == "<-")])
+			frontier = following
+			if not frontier:
+				break
+		return {"format": "onto.view-reach/1",
+			"input": {"name": input.name, "path": input.path, "attr": input.attr, **({"many": True} if input.many else {})},
+			"roots": [short(root) for root in roots],
+			"links": [{"from": a, "link": link, "to": b, "suppliers": suppliers} for (a, link, b), suppliers in sorted(links.items())],
+			"fields": {kind: dict(sorted(members.items())) for kind, members in sorted(fields.items())}}
 
 	def checkValue(self, param: ViewInput, value) -> None:
 		"""Check the concrete JSON argument against its declared source key before using it for a read."""

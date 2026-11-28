@@ -22,6 +22,7 @@ Contract
   CapturedAt DateTime
   Ratio Percent {scale=1}
   Term Duration {unit=Year}
+  Elapsed Duration {unit=Month}
   Count Integer
   Name Text
 """.lstrip())])
@@ -33,6 +34,7 @@ Contract
   CapturedAt DateTime
   Rate Percent {scale=100}
   Term Duration {unit=Month}
+  Elapsed Duration {unit=Year}
   * Terms Duration {unit=Month}
   Count Integer
   Name Text
@@ -43,6 +45,7 @@ Contract
   contracts.CapturedAt
   contracts.Rate
   contracts.Term
+  contracts.Elapsed
   contracts.Terms
   contracts.Count
   contracts.Name
@@ -54,6 +57,7 @@ Contract -> Contract
   CapturedAt <- CapturedAt
   Rate <- Ratio
   Term <- Term
+  Elapsed <- Elapsed
   Terms <- Term
   Count <- Count
   Name <- Name
@@ -66,6 +70,7 @@ Contract <- rows[*] {id=id}
   CapturedAt <- capturedAt
   Ratio <- ratio
   Term <- term
+  Elapsed <- elapsed
   Count <- count
   Name <- name
 """.lstrip()))
@@ -75,11 +80,11 @@ def contracts(*, absent="omit", rateAbsent=None, extra=None):
 	parameters = {"dueFrom": ListFilter("Due", "gte"), "dueUntil": ListFilter("Due", "lte"),
 		"capturedBefore": ListFilter("CapturedAt", "lt"),
 		"rateAbove": ListFilter("Ratio", "gt", spelling={"mode": "MoreThan", "value": "{value}"}, absent=rateAbsent),
-		"termFrom": ListFilter("Term", "gte"), "countAbove": ListFilter("Count", "gt"),
+		"termFrom": ListFilter("Term", "gte"), "elapsedFrom": ListFilter("Elapsed", "gte"), "countAbove": ListFilter("Count", "gt"),
 		"page": ListPage("number"), "size": ListPage("size"), **(extra or {})}
 	read = ListRead("Crm/Contract", [BINDING],
 		{"method": "POST", "path": "/contracts", "body": {"due": {"from": "{dueFrom}", "until": "{dueUntil}"},
-			"capturedBefore": "{capturedBefore}", "rate": "{rateAbove}", "term": "{termFrom}", "count": "{countAbove}",
+			"capturedBefore": "{capturedBefore}", "rate": "{rateAbove}", "term": "{termFrom}", "elapsed": "{elapsedFrom}", "count": "{countAbove}",
 			"page": "{page}", "size": "{size}"}},
 		parameters, total="count", absent=absent)
 	return HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, {},
@@ -107,12 +112,39 @@ def testSpelledAndConvertedBoundsReachTheRequestExactly() -> None:
 	assert "rate" not in plan(contracts())["steps"][0]["body"]
 
 
+def testAForwardConversionThatCanRoundDoesNotOfferBounds() -> None:
+	operator = contracts()
+	# NOTE: Two months round to this value in years, but the exact inverse is greater than two months.
+	with pytest.raises(ValueError, match="Session.Unfilterable: .* cannot filter Contract.Elapsed by gte"):
+		plan(operator, {"field": "Contract.Elapsed", "gte": "0.1666666666666667"})
+	assert "Contract.Elapsed" not in operator.listQueries["Contracts"]["filters"]
+
+
 def testASpelledParameterCanBeOmittedWhileOtherParametersStayNull() -> None:
 	operator = contracts(absent="null", rateAbsent="omit")
 	body = plan(operator)["steps"][0]["body"]
 	assert "rate" not in body
 	assert body["term"] is None
 	assert plan(operator, {"field": "Contract.Rate", "gt": "5"})["steps"][0]["body"]["rate"] == {"mode": "MoreThan", "value": "0.05"}
+
+
+def testAFilterSpellingCannotPutAPlaceholderInAnObjectKey() -> None:
+	spelling = {"mode-{value}": "MoreThan", "value": "{value}"}
+	with pytest.raises(ValueError, match="filter spelling takes only"):
+		contracts(extra={"rateAbove": ListFilter("Ratio", "gt", spelling=spelling)})
+
+
+@pytest.mark.parametrize("part", [{"body": {"{dueFrom}": "start"}}, {"api": "{dueFrom}"}], ids=["object-key", "api"])
+def testAListRequestPlaceholderMustBeInAnInterpolatedValue(part: dict) -> None:
+	read = ListRead("Crm/Contract", [BINDING], {"path": "/contracts", **part}, {"dueFrom": ListFilter("Due", "gte")})
+	with pytest.raises(ValueError, match="placeholders.*request values"):
+		HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, {}, SimpleNamespace(), lists={"contracts": read})
+
+
+def testADeclaredFilterNeedsARequestPlaceholder() -> None:
+	read = ListRead("Crm/Contract", [BINDING], {"path": "/contracts"}, {"dueFrom": ListFilter("Due", "gte")})
+	with pytest.raises(ValueError, match="no list placeholder for dueFrom"):
+		HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, {}, SimpleNamespace(), lists={"contracts": read})
 
 
 @pytest.mark.parametrize("predicate", [

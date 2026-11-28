@@ -245,14 +245,21 @@ def readLink(model: Model, inputTargets: dict[str, set[str]], step: str, read: V
 	return link
 
 
+def followedLinks(hops) -> tuple[set[str], set[tuple[str, str, str]]]:
+	"""The relations a view's binding hops follow, and the associations it goes through, in by one role and out by
+	another, as `(association, role in, role out)`."""
+	hops = {hop for hop in hops if hop.test is None}
+	relations = {hop.field.relation for hop in hops if hop.field.relation}
+	# An association can prove a link when the view follows both selected roles.
+	roles = {(a.field.owner, a.field.member, b.field.member) for a in hops for b in hops
+		if a.reverse and not b.reverse and b.parent == a.population and a.field.owner == b.field.owner}
+	return relations, roles
+
+
 def planReadSteps(model: Model, view: RootedView, reads: dict[str, ViewRead], links: dict[str, Field]) -> dict:
 	"""Order the catalogue reachable along the view's links and compositions, or from unrestricted providers."""
 	seedKey = view.input.key
-	hops = {hop for path in view.paths.values() for hop in path if hop.test is None}
-	followedRelations = {hop.field.relation for hop in hops if hop.field.relation}
-	# An association can prove a link when the view follows both selected roles.
-	followedRoles = {(a.field.owner, a.field.member, b.field.member) for a in hops for b in hops
-		if a.reverse and not b.reverse and b.parent == a.population and a.field.owner == b.field.owner}
+	followedRelations, followedRoles = followedLinks(hop for path in view.paths.values() for hop in path)
 
 	def admits(link: Field | None) -> bool:
 		if link is None or link.relation in followedRelations or annotation(model.get(link.relation).ann, "part"):
@@ -279,7 +286,7 @@ def planReadSteps(model: Model, view: RootedView, reads: dict[str, ViewRead], li
 	return steps
 
 
-__all__ = ["LIST_OPERATORS", "ListDirection", "ListFilter", "ListKeys", "ListPage", "ListRead", "ListSearch", "ListSort", "ViewRead", "planReadSteps", "readLink",
-	"readSelection"]
+__all__ = ["LIST_OPERATORS", "ListDirection", "ListFilter", "ListKeys", "ListPage", "ListRead", "ListSearch", "ListSort", "ViewRead", "followedLinks", "planReadSteps",
+	"readLink", "readSelection"]
 
 # EOF
