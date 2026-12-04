@@ -817,24 +817,35 @@ class HexaViewOperator:
 			"""Whether a read's input corresponds to instances of `type`: the read of a group for a group's rows."""
 			return any(self.targetModel.isA(target, type) or self.targetModel.isA(type, target) for target in self.inputTargets[self.reads[step].key])
 
-		def register(key, candidates, rows=None, parent=None):
-			"""Choose the first read supplying the obligation: the reads keyed as the read of its rows (`rows`) first, or
-			for rows reached backwards, the reads keyed by their parent population's type (`parent`)."""
-			order = sorted(steps, key=lambda s: rows is not None and self.reads[s].key != self.reads[rows].key
-				or parent is not None and not keyedBy(s, parent))
+		# Backward hops read rows filed under their parent; forward hops name the rows through their incoming link.
+		rowTypes = {view.root: set(self.sourceModel.lineage(view.input.path))}
+		rowReads, linkReads = {}, {}
+
+		def register(key, candidates, alias, *, reverse=False):
+			"""Choose the first eligible supplier, using the population's row origin before step order."""
+			kind = view.populations[alias].type
+			rowRead = rowReads.get(alias)
+
+			def priority(step):
+				if reverse:
+					return 0 if keyedBy(step, kind) else 1
+				if rowRead is not None:
+					return 0 if self.reads[step].key == self.reads[rowRead].key else 1
+				if alias in linkReads:
+					if step == linkReads[alias]:
+						return 0
+					return 1 if keyedBy(step, kind) else 2
+				return 0
+
+			order = sorted(steps, key=priority)
 			supplier = next((s for s in order if any(admitted(s, candidates))), None)
 			matches[key] = [{"resolved": True, "supplier": supplier}] if candidates else []
 			if sources is not None and supplier is not None:
 				sources[key] = set(admitted(supplier, candidates))
 			return supplier
 
-		# A shared target type need not have the same source rows in two populations, nor the same read: rows reached
-		# backwards are those of the read stating their link. A read keyed otherwise reads other rows (notes filed under
-		# another key), and failing, would hide these rows' facts; among reads of their key, catalogue order decides.
 		# A population's filters narrow its rows to the types a line can give the tested value (`passing`), before the read
 		# of its link is chosen: rows that cannot pass the filter do not decide which read gives the population its rows.
-		rowTypes = {view.root: set(self.sourceModel.lineage(view.input.path))}
-		rowReads = {view.root: None}
 		for alias, path in view.paths.items():
 			filters = [h for h in path if h.population == alias and h.test is not None]
 			for hop in (h for h in path if h.population == alias):
@@ -844,20 +855,17 @@ class HexaViewOperator:
 					passing = self.passing({c[int(not hop.reverse)] for c in candidates}, filters, produces)
 					candidates = [c for c in candidates if c[int(not hop.reverse)] in passing]
 					rowTypes[alias] = passing
-					# NOTE: Rows reached backwards are filed under their parent: a read of another key states their link
-					# only for the rows it happens to read (spec-06 Rooted retrieval).
-					supplier = register(hop.key, candidates, None if hop.reverse else rowReads[hop.parent],
-						view.populations[hop.parent].type if hop.reverse else None)
-					rowReads[alias] = supplier if hop.reverse else None
+					supplier = register(hop.key, candidates, hop.parent, reverse=hop.reverse)
+					(rowReads if hop.reverse else linkReads)[alias] = supplier
 				else:
 					candidates = [c for c in candidates if c[0] in rowTypes[alias] and (
 						not hop.ancestor or c[1] in rowTypes[hop.ancestor])]
-					register(hop.key, candidates, rowReads[alias])
+					register(hop.key, candidates, alias)
 		for key, projection in view.selections.items():
 			alias = projection.population
-			register(key, [c for c in inputs[projection.field] if c[0] in rowTypes[alias]], rowReads[alias])
+			register(key, [c for c in inputs[projection.field] if c[0] in rowTypes[alias]], alias)
 		if rows is not None:
-			rows.update(types=rowTypes, reads=rowReads)
+			rows.update(types=rowTypes, reads=rowReads, links=linkReads)
 		return matches
 
 	def passing(self, types: set, filters: list, produces: dict) -> set:
@@ -890,7 +898,7 @@ class HexaViewOperator:
 
 	def reachPlan(self, input: ViewInput, populations: list[ViewPopulation], projections: list[ViewLine]) -> tuple | None:
 		"""Plan a path view in memory: its resolved view, each obligation's supplier, and each population's source row types
-		and the read of its rows; None when the operator would reject the view."""
+		and row origin; None when the operator would reject the view."""
 		decl = Decl("view", f"{self.target.namespace}/Reach", viewInput=input, viewPopulations=populations,
 			viewLines=projections)
 		try:
@@ -968,10 +976,10 @@ class HexaViewOperator:
 			return field.relation in viaRelations or field.owner in viaAssociations
 
 		def state(view: RootedView, rows: dict, alias: str) -> tuple:
-			"""What a population reaches depends on its type, the source row types behind it, the read of its rows and the
-			discovery links followed to it."""
+			"""What a population reaches depends on its type, its source row types and origin, and the discovery links
+			followed to it."""
 			relations, roles = followedLinks(view.paths[alias])
-			return (view.populations[alias].type, frozenset(rows["types"][alias]), rows["reads"][alias],
+			return (view.populations[alias].type, frozenset(rows["types"][alias]), rows["reads"].get(alias), rows["links"].get(alias),
 				frozenset(relations & viaRelations), frozenset(roles & viaRoles))
 
 		frontier, seen = [], set()

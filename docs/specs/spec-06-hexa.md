@@ -57,6 +57,11 @@ from a read of the group (its timeline), and rows filed under a client from a
 read of the client (their comment list), though each read also states links
 to the other. A read of another key states the link only for the rows it
 happens to read.
+For a population reached forward (`->`), its fields, its filter evidence
+and the forward links from it come first from the read stating its incoming
+link, then from reads keyed by its own type. Other reads may bind different
+rows of that type: an adviser's records can name other groups, while the
+application's group has its own read.
 A population's value filters (`where member=value`) narrow its rows, before
 any read is chosen for them, to the source types a mapping line can give the
 tested value: a literal gives its own value, a value map the values it maps to,
@@ -257,8 +262,8 @@ one. It is not a mapping scope's [reach](#reach).
   Only the catalogue's reads supply: a session's store reads are not planned.
 - **Exploring.** Breadth first, at most `depth` links from a root. What a
   population reaches depends on its type, the source row types behind it, the
-  read of its rows when it is reached backwards, and the discovery links
-  (`via`) followed to it: a population reached again with all four the same is
+  supplier and direction of its incoming link, and the discovery links
+  (`via`) followed to it: a population reached again with the same state is
   not explored again, since its links and fields would be the same. Only
   discovery links change the reads a view may take, so the other links from a
   population are planned together. Reach plans in memory and reads nothing.

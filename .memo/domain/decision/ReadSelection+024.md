@@ -49,5 +49,14 @@ selection, a matter's note list no longer supplies its clients' notes either
 (`tests/T06-023`). The user chose this over declaring, on each read, the links
 it reads completely, which repeats what its key says.
 
+**Amendment (2026-12-05)**: for a population reached forward, choose suppliers
+for its fields, filters and onward forward links from the read stating its
+incoming link, then from reads keyed by its type, then from other reads.
+This uses the rows actually named by the link: a matter's list of mentions
+may name other people, while a client's own read answers for that client.
+Reach distinguishes forward paths by their incoming link's supplier;
+otherwise two paths to the same type can hide one another's onward links.
+
 Sources: `docs/specs/spec-06-hexa.md#rooted-retrieval`,
-`tests/T06-023-hexa-read-selection.py`, commit `09545f0`
+`tests/T06-023-hexa-read-selection.py`, `tests/T06-033-hexa-forward-rows.py`,
+commit `09545f0`
