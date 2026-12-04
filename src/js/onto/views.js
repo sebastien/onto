@@ -138,13 +138,10 @@ function reverseBound(value, { type, factor }) {
 	return factor ? arithmetic("divide", [arithmetic("multiply", [number, factor[0]]), factor[1]], { exact: true }) : number;
 }
 
-/** Each planned read's wave: 0 without a provider, one more than its provider's otherwise. */
+/** Each planned read's wave: 0 without a provider, one more than its last provider's otherwise. */
 export function readWaves(steps, providers) {
 	const waves = new Map();
-	for (const name of steps) {
-		const provider = providers.get(name);
-		waves.set(name, provider ? waves.get(provider) + 1 : 0);
-	}
+	for (const name of steps) waves.set(name, Math.max(-1, ...providers.get(name).map(provider => waves.get(provider))) + 1);
 	return waves;
 }
 
@@ -464,8 +461,8 @@ export class ViewOperator {
 		const result = planned ?? await this.plan(view, seed, fields);
 		const param = this.views[view].input, steps = result.steps.map(item => item.step);
 		if (Object.hasOwn(result, "query")) seed = { [param.name]: result.query };
-		// The view's provider of each key, not any earlier read discovering it: the view may not take it from that one.
-		const providers = new Map(result.steps.map(item => [item.step, item.requires[0] ?? null])), waves = readWaves(steps, providers);
+		// The view's providers of each key, not any earlier read discovering it: the view may not take it from that one.
+		const providers = new Map(result.steps.map(item => [item.step, item.requires])), waves = readWaves(steps, providers);
 		// A replayed journal may name host reasons this process has not declared yet.
 		for (const entry of replay ?? []) if (typeof entry?.failure?.code === "string" && entry.failure.code.startsWith("ViewRead.")) readCode(entry.failure.code.slice("ViewRead.".length));
 		const env = { FailureClassify: readClassify, ...this.operations, ...operations, ClockRead: () => now, DocumentFetch: documentFetch(fetch),
@@ -662,10 +659,10 @@ export class ViewOperator {
 		return value === `{${read.input.name}}` ? requestTemplate(read) : requestFor(read, value);
 	}
 
-	/** A read's input values: the seed, or what its `provider` (an earlier wave) discovered, in order. */
-	readValues(name, provider, param, seed, outputs) {
-		if (this.reads[name].input.key === param.key && !provider) return [seed[param.name]];
-		return [...new Set((provider ? outputs.get(provider) : []).flatMap(output => output.status === "ok" ? output.discovered : []))];
+	/** A read's input values: the seed, or what its `providers` (earlier waves) discovered, in order, each once. */
+	readValues(name, providers, param, seed, outputs) {
+		if (this.reads[name].input.key === param.key && !providers.length) return [seed[param.name]];
+		return [...new Set(providers.flatMap(provider => (outputs.get(provider) ?? []).flatMap(output => output.status === "ok" ? output.discovered : [])))];
 	}
 
 	/** The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once. */

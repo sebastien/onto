@@ -279,15 +279,26 @@ def planReadSteps(model: Model, view: RootedView, reads: dict[str, ViewRead], li
 	first = [name for name in lists if reads[name].key == seedKey] if view.many else []
 	if len(first) > 1:
 		raise ValueError(f"several list reads of {view.input.path}: {', '.join(sorted(first))}")
-	providers, steps = {seedKey: first[0] if first else None}, {name: {"requires": [], "capability": name} for name in first}
-	while ready := [(name, read) for name, read in reads.items() if name not in steps and name not in lists and read.key in providers]:
+	# NOTE: Several reads may provide a key along links the view takes it along: the reads keyed by it take every key
+	# they discover. A read providing its key without a link would give every view its keys: it provides one alone.
+	providers, reached = {seedKey: first[:1]}, set(first)
+	while ready := [(name, read) for name, read in reads.items() if name not in reached and name not in lists and read.key in providers]:
 		for name, read in ready:
-			parent = providers[read.key]
-			steps[name] = {"requires": [parent] if parent else [], "capability": name}
+			reached.add(name)
 			if read.provides and (key := read.provides.key) != seedKey and admits(links.get(name)):
-				if key in providers:
-					raise ValueError(f"ambiguous providers of {key}: {providers[key]}, {name}")
-				providers[key] = name
+				others = providers.setdefault(key, [])
+				if others and (name not in links or any(other not in links for other in others)):
+					raise ValueError(f"ambiguous providers of {key}: {', '.join(others)}, {name} (a provider without via must be the only one)")
+				others.append(name)
+	requires = {name: [] if name in first else providers[reads[name].key] for name in reached}
+	# Providers precede consumers: each read in the first wave after all of its providers, in catalogue order within one.
+	steps, pending = {}, [name for name in reads if name in requires]
+	while pending:
+		if not (ready := [name for name in pending if all(provider in steps for provider in requires[name])]):
+			keys = sorted({reads[name].key for name in pending})
+			raise ValueError(f"cyclic providers prevent ordering {', '.join(pending)} (waiting for {', '.join(keys)})")
+		steps.update((name, {"requires": list(requires[name]), "capability": name}) for name in ready)
+		pending = [name for name in pending if name not in steps]
 	return steps
 
 

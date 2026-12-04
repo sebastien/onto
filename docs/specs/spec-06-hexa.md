@@ -100,8 +100,12 @@ relation is a composition ([`{part}`](spec-01-ontology.md#binary-shorthand)): a 
 what its populations reach and the parts and wholes of those, never what
 another link leads to. Otherwise the read is still a step of the view, keyed
 by its input, and provides nothing. A read without `via` provides its key to
-every view. Among the reads a view takes a key from, a discovered key needs
-one provider; a view with two is rejected when the operator is built.
+every view. Several reads can provide the same key when each is admitted by
+its `via` link. For example, a task's application and policy can each name a
+group. The reads of the groups take all the keys the providers discover, each
+once. A provider without `via` must be the only provider of its key in that
+view. The operator rejects a view with competing providers in that case, or
+with a cycle among its providers (DEC0046).
 
 `selects` optionally declares a condition the read's rows of a source entity
 type satisfy, e.g. `{"Exchange/Listing": "Venue:XNYS"}`. Tests can list
@@ -155,7 +159,7 @@ A report or retrieval is one hexa run. A read with a `request` is a
 `RequestSend(request)` effect; any other read is a `DocumentFetch(step, value)`
 effect, which `fetch` answers (plain or `async`). Reads run in waves: a read
 whose input is the seed is in the first wave, and a read of a discovered key is
-in the wave after its provider's. A wave's effects are performed concurrently
+in the wave after its last provider. A wave's effects are performed concurrently
 (hexa's `parallel`, at most `maxConcurrency` at a time), each distinct request
 once, even when several reads need its response, and a response is not
 requested again later in the run. Each read of the wave is then checked, bound
@@ -258,7 +262,7 @@ one. It is not a mapping scope's [reach](#reach).
 - **Listed.** A link is listed when its hop has a supplier in its path view's
   plan, and a field when its projection has one, each with the reads that
   supply it, in catalogue order. A path view the operator rejects lists
-  nothing: one following two links that give a key two providers, for one.
+  nothing: one taking a key from a read without `via` and from another, for one.
   Only the catalogue's reads supply: a session's store reads are not planned.
 - **Exploring.** Breadth first, at most `depth` links from a root. What a
   population reaches depends on its type, the source row types behind it, the
@@ -428,8 +432,12 @@ The `/2` bundle contains:
   declared functions and value maps their transforms call, with resolved
   signatures; library functions name their implementation, which the host supplies;
 - `views`: each rooted view resolved to populations, hops and selections,
-  with the reads it may take (`steps`, each with the read providing its key)
+  with the reads it may take (`steps`, each with the reads providing its key)
   and the read supplying each obligation; `keyTypes` and `inputTargets`.
+
+Bundles with more than one provider in a step's `requires` need a runtime
+that reads all of them. Earlier runtimes read only the first provider. This
+also applies to session bundles (`/3`).
 
 Slots whose shapes depend on an ontology revision stay program-local, as in
 Python; fixed-shape selector captures are declared process-wide. Function

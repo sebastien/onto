@@ -243,12 +243,11 @@ def responseValue(data: object, path: str) -> object:
 	return data
 
 
-def readWaves(steps: list[str], providers: dict[str, str | None]) -> dict[str, int]:
-	"""Each planned read's wave: 0 without a provider, one more than its provider's otherwise."""
+def readWaves(steps: list[str], providers: dict[str, list[str]]) -> dict[str, int]:
+	"""Each planned read's wave: 0 without a provider, one more than its last provider's otherwise."""
 	waves = {}
 	for name in steps:
-		provider = providers[name]
-		waves[name] = waves[provider] + 1 if provider else 0
+		waves[name] = max((waves[provider] + 1 for provider in providers[name]), default=0)
 	return waves
 
 
@@ -1146,8 +1145,8 @@ class HexaViewOperator:
 		if "query" in result:
 			seed = {param.name: result["query"]}
 		steps = [step["step"] for step in result["steps"]]
-		# NOTE: The view's provider of each key, not any earlier read discovering it: the view may not take it from that one.
-		providers = {step["step"]: step["requires"][0] if step["requires"] else None for step in result["steps"]}
+		# NOTE: The view's providers of each key, not any earlier read discovering it: the view may not take it from that one.
+		providers = {step["step"]: step["requires"] for step in result["steps"]}
 		waves = readWaves(steps, providers)
 		# NOTE: A replayed journal may name host reasons this process has not declared yet.
 		for entry in replay or ():
@@ -1248,11 +1247,12 @@ class HexaViewOperator:
 			return listRequestFor(read, value["parameters"])
 		return requestTemplate(read) if value == "{" + read.input.name + "}" else requestFor(read, value)
 
-	def readValues(self, name: str, provider: str | None, param: ViewInput, seed: dict, outputs: dict) -> list:
-		"""A read's input values: the seed, or what its `provider` (an earlier wave) discovered, in order."""
-		if self.reads[name].key == param.key and provider is None:
+	def readValues(self, name: str, providers: list[str], param: ViewInput, seed: dict, outputs: dict) -> list:
+		"""A read's input values: the seed, or what its `providers` (earlier waves) discovered, in order, each once."""
+		if self.reads[name].key == param.key and not providers:
 			return [seed[param.name]]
-		return list(dict.fromkeys(item for output in outputs.get(provider, ()) if output["status"] == "ok" for item in output["discovered"]))
+		return list(dict.fromkeys(item for provider in providers for output in outputs.get(provider, ()) if output["status"] == "ok"
+			for item in output["discovered"]))
 
 	def readEffect(self, name: str, value: object) -> dict:
 		"""The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once."""

@@ -14,6 +14,7 @@ pytest.importorskip("hexa.shapes")
 
 from onto import Source, loadBinding, loadMapping, loadOntology  # noqa: E402
 from onto.integrations.hexa import HexaViewOperator, ViewDocument, ViewRead  # noqa: E402
+from onto.integrations.hexa.catalogue import planReadSteps  # noqa: E402
 from onto.integrations.hexa.operations import HexaMappingOperator  # noqa: E402
 from onto.ontology import ViewInput  # noqa: E402
 from onto.referential import loadReferential  # noqa: E402
@@ -195,11 +196,35 @@ def test_a_view_follows_a_link_through_its_context():
 	assert "Analysis" not in engine(roles).steps["ClientHistory"]
 
 
-def test_two_links_a_view_takes_one_key_along_are_ambiguous():
-	history = "@view ApplicationHistory(applicationId: S/Application.Id)\n  application: Application\n" \
-		"  clients: Party = application -> concernsClient\n  analyses: Engagement = clients -> isClientIn\n  analyses.Date\n"
-	with pytest.raises(ValueError, match="ApplicationHistory: ambiguous providers of Source/Analysis.Id: Application, ClientAnalyses"):
-		engine(COMPOSED + history)
+HISTORY = "@view ApplicationHistory(applicationId: S/Application.Id)\n  application: Application\n" \
+	"  clients: Party = application -> concernsClient\n  analyses: Engagement = clients -> isClientIn\n  analyses.Date\n"
+
+
+def test_two_links_a_view_takes_one_key_along_each_provide_it():
+	# Both providers name a1; the client's list also names a2. Each analysis is read once.
+	assert engine(COMPOSED + HISTORY).steps["ApplicationHistory"]["Analysis"]["requires"] == ["Application", "ClientAnalyses"]
+	result = report("ApplicationHistory", {"applicationId": "app1"}, COMPOSED + HISTORY)
+	assert result["gaps"] == []
+	assert [(call["step"], call["input"]) for call in result["calls"] if call["step"] == "Analysis"] == [
+		("Analysis", {"analysisId": "a1"}), ("Analysis", {"analysisId": "a2"})]
+	assert sorted((fact["subject"], fact["value"]) for fact in result["facts"]) == [("Engagement_a1", "2026-09-21"), ("Engagement_a2", "2026-09-29")]
+
+
+def test_reads_in_the_same_wave_keep_catalogue_order_even_if_one_key_was_reached_earlier():
+	operator = engine(COMPOSED + HISTORY)
+	otherKey = ViewInput("otherId", "Source/Analysis", "OtherId")
+	catalogue = {"Peer": ViewRead(otherKey, []), "Analysis": operator.reads["Analysis"], **operator.reads,
+		"Other": ViewRead(CLIENT, [], otherKey)}
+	steps = planReadSteps(operator.targetModel, operator.views["ApplicationHistory"], catalogue, operator.links)
+	assert list(steps) == ["Application", "ApplicationClients", "ClientAnalyses", "Other", "Peer", "Analysis"]
+
+
+def test_providers_that_take_their_key_from_each_other_are_refused():
+	# A client's analyses name their clients, whose analyses name them: neither can be read first.
+	cyclic = ViewRead(ANALYSIS, [ANALYSIS_BINDING], CLIENT, via="Target/Engagement.hasClient")
+	history = HISTORY.replace("  analyses.Date\n", "  others: Party = analyses -> hasClient\n  analyses.Date\n")
+	with pytest.raises(ValueError, match="ApplicationHistory: cyclic providers prevent ordering ClientAnalyses, Analysis"):
+		engine(COMPOSED + history, Analysis=cyclic)
 
 
 def test_a_read_without_a_link_provides_its_key_to_every_view():

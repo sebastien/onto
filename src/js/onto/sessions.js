@@ -133,7 +133,7 @@ export class SessionViewOperator extends ViewOperator {
 	/** Give the store the obligations on slots it holds: store reads, holders and writability (spec-09 "Results"). */
 	storePlan(view, fields, result) {
 		const rooted = this.views[view], matched = this.matched(rooted), pages = rooted.pages ?? {};
-		const providers = new Map(result.steps.map(step => [step.step, step.requires[0] ?? null]));
+		const providers = new Map(result.steps.map(step => [step.step, step.requires]));
 		const later = Math.max(-1, ...readWaves([...providers.keys()], providers).values()) + 1;
 		const steps = new Map(), selections = new Map(), populations = new Map();
 		const storeStep = alias => {

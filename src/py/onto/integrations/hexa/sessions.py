@@ -141,7 +141,7 @@ class SessionViewOperator(HexaViewOperator):
 		"""Give the store the obligations on slots it holds: store reads, holders and writability (spec-09 "Results")."""
 		rooted = self.views[view]
 		matched = self.matched(rooted)
-		providers = {step["step"]: step["requires"][0] if step["requires"] else None for step in result["steps"]}
+		providers = {step["step"]: step["requires"] for step in result["steps"]}
 		later = max(readWaves(list(providers), providers).values(), default=-1) + 1
 		steps: dict[str, Json] = {}
 		selections: dict[tuple[str, str], set[str]] = defaultdict(set)

@@ -56,6 +56,10 @@ following two links to one key is still rejected; taking the union of their
 keys would be a later decision. A population reached through an ordinary link
 (the clients' jobs) holds what the view's reads find, not every such record.
 
+**Amendment (2026-12-05)**: [domain/decision:ViewKeyProviders+046] replaces
+the one-provider restriction for keys discovered along admitted links.
+The rules for which links a view takes keys along still apply.
+
 Related: [domain/decision:ReadSelection+024], [domain/decision:ContextLinks+023]
 
 Sources: `docs/specs/spec-01-ontology.md#binary-shorthand`,
