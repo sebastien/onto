@@ -52,13 +52,15 @@ class ListFilter:
 	"""A filter on a source attribute of the rows and the operator the endpoint applies.
 
 	`of` names a related source type supplied by the list. `spelling`, when given, wraps the parameter at `{value}`.
-	`absent` overrides the read's treatment of this placeholder when it has no value."""
+	`absent` overrides the read's treatment of this placeholder when it has no value. `days` declares that the endpoint
+	compares a date-time attribute by its day: its bounds are dates (DEC0045)."""
 
 	attr: str
 	operator: str
 	spelling: object = None
 	of: str | None = None
 	absent: str | None = None
+	days: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -159,10 +161,13 @@ class ListRead:
 				slot = model.lookup(owner, attr)
 				if slot is None:
 					raise ValueError(f"{name}: no attribute {attr} on {owner}")
-				if isinstance(parameter, ListFilter) and parameter.operator in RANGE_OPERATORS:
-					kind = model.resolveType(slot.type, slot.ann)
-					if kind.builtin not in RANGE_TYPES or isMulti(model, slot):
-						raise ValueError(f"{name}: a range filter needs one date, date-time or numeric value on {owner}.{attr}")
+				if not isinstance(parameter, ListFilter) or not (parameter.days or parameter.operator in RANGE_OPERATORS):
+					continue
+				kind = model.resolveType(slot.type, slot.ann)
+				if parameter.days and (parameter.operator not in RANGE_OPERATORS or kind.builtin != "DateTime"):
+					raise ValueError(f"{name}: a day filter is a range filter on a date-time, not {parameter.operator} on {owner}.{attr}")
+				if kind.builtin not in RANGE_TYPES or isMulti(model, slot):
+					raise ValueError(f"{name}: a range filter needs one date, date-time or numeric value on {owner}.{attr}")
 		if len(kinds.get(ListSort, [])) > 1 or len(kinds.get(ListDirection, [])) > 1 or kinds.get(ListDirection) and not kinds.get(ListSort):
 			raise ValueError("a list read has at most one sort parameter, and a direction only with it")
 		if len(kinds.get(ListSearch, [])) > 1:

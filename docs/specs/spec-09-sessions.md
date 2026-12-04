@@ -355,7 +355,7 @@ has:
 
   | Kind | Declares |
   | --- | --- |
-  | Filter | A source attribute of the row type (or a related type named by `of`) and an operator: `eq`, `in`, `exists`, `contains` for text the system matches in part, or `gt`, `gte`, `lt`, `lte` for dates, date-times and numbers |
+  | Filter | A source attribute of the row type (or a related type named by `of`) and an operator: `eq`, `in`, `exists`, `contains` for text the system matches in part, or `gt`, `gte`, `lt`, `lte` for dates, date-times and numbers. Use `days=True` when the endpoint compares a date-time by day |
   | Keys | The row type's key, to `include` or to `exclude`, with a maximum set size |
   | Sort | The source attributes the endpoint sorts by, and their spellings, with the one it sorts by, ascending, when a query gives none, for an endpoint that requires a sort (DEC0038) |
   | Direction | The values the endpoint takes for an ascending and a descending sort (DEC0038) |
@@ -373,6 +373,11 @@ has:
   to use an endpoint's default while other parameters are sent as null.
   A filter can also place two bounds in one request member using two separate parameters,
   such as `{"from": "{from}", "until": "{until}"}`.
+- **Day filters.** `ListFilter("Created", "gte", days=True)` declares that the
+  endpoint compares a date-time by day in its own time zone. `days=True` takes
+  any range operator (`gt`, `gte`, `lt`, `lte`) and only a `DateTime`
+  attribute. Bounds are dates, sent as given. `gte` and `lte` include the
+  bound day; `gt` and `lt` exclude it (DEC0045).
 - **Related rows.** `ListFilter("Status", "in", of="Deal")` tests an
   attribute of another type the list read binds beside its rows. The
   endpoint keeps a row when one of those related rows satisfies all its
@@ -428,7 +433,8 @@ are the parameter's source type:
   months to years, does not offer bounds. The query uses the inverse factor,
   and the result must be an exact decimal in the source type. Currency and
   period are not converted. A function, value map or literal does not
-  reverse a bound. An invalid or inexact bound fails with
+  reverse a bound. Through a day filter, a date-time field takes date bounds,
+  and only dates. An invalid or inexact bound fails with
   `Session.Unfilterable`.
 
 - **Related populations.** A system-held predicate may name a projected

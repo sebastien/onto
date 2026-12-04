@@ -1,4 +1,4 @@
-"""List query bounds and their exact reversal (spec-09 "Key queries", DEC0040)."""
+"""List query bounds and their exact reversal (spec-09 "Key queries", DEC0040), a date-time's by day (DEC0045)."""
 
 from __future__ import annotations
 
@@ -76,7 +76,7 @@ Contract <- rows[*] {id=id}
 """.lstrip()))
 
 
-def contracts(*, absent="omit", rateAbsent=None, extra=None):
+def contracts(*, absent="omit", rateAbsent=None, extra=None, request=None):
 	parameters = {"dueFrom": ListFilter("Due", "gte"), "dueUntil": ListFilter("Due", "lte"),
 		"capturedBefore": ListFilter("CapturedAt", "lt"),
 		"rateAbove": ListFilter("Ratio", "gt", spelling={"mode": "MoreThan", "value": "{value}"}, absent=rateAbsent),
@@ -85,7 +85,7 @@ def contracts(*, absent="omit", rateAbsent=None, extra=None):
 	read = ListRead("Crm/Contract", [BINDING],
 		{"method": "POST", "path": "/contracts", "body": {"due": {"from": "{dueFrom}", "until": "{dueUntil}"},
 			"capturedBefore": "{capturedBefore}", "rate": "{rateAbove}", "term": "{termFrom}", "elapsed": "{elapsedFrom}", "count": "{countAbove}",
-			"page": "{page}", "size": "{size}"}},
+			"page": "{page}", "size": "{size}", **(request or {})}},
 		parameters, total="count", absent=absent)
 	return HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, {},
 		SimpleNamespace(rootHandle=lambda _input, value, _kind: value), lists={"contracts": read})
@@ -168,6 +168,33 @@ def testInvalidInexactAndUnsupportedBoundsAreRefused(predicate) -> None:
 def testAReadCannotDeclareABoundOnText() -> None:
 	with pytest.raises(ValueError, match="range filter.*Name"):
 		contracts(extra={"name": ListFilter("Name", "gt")})
+
+
+def days(lower="gte", upper="lte"):
+	"""A list read whose endpoint compares the capture date-times by day, both bounds in one member."""
+	return contracts(extra={"capturedFrom": ListFilter("CapturedAt", lower, days=True), "capturedUntil": ListFilter("CapturedAt", upper, days=True)},
+		request={"captured": {"from": "{capturedFrom}", "until": "{capturedUntil}"}})
+
+
+@pytest.mark.parametrize(("lower", "upper"), [("gte", "lte"), ("gt", "lt")])
+def testADayFilterTakesDatesOnADateTime(lower, upper) -> None:
+	operator = days(lower, upper)
+	lowerBound = {"field": "Contract.CapturedAt", lower: "2026-12-01"}
+	upperBound = {"field": "Contract.CapturedAt", upper: "2026-12-31"}
+	result = plan(operator, lowerBound, upperBound)
+	assert result["steps"][0]["body"]["captured"] == {"from": "2026-12-01", "until": "2026-12-31"}
+	assert operator.listQueries["Contracts"]["filters"]["Contract.CapturedAt"][lower]["bound"] == {"type": "Date"}
+
+
+def testADayFilterRefusesADateTimeBound() -> None:
+	with pytest.raises(ValueError, match="Session.Unfilterable"):
+		plan(days(), {"field": "Contract.CapturedAt", "gte": "2026-12-01T09:30:00+13:00"})
+
+
+@pytest.mark.parametrize("parameter", [ListFilter("Due", "gte", days=True), ListFilter("CapturedAt", "eq", days=True)], ids=["date", "eq"])
+def testADayFilterIsARangeOnADateTime(parameter) -> None:
+	with pytest.raises(ValueError, match="day filter"):
+		contracts(extra={"day": parameter}, request={"day": "{day}"})
 
 
 def testABoundCannotOverwriteAnotherBound() -> None:

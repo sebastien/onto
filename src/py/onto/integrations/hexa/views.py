@@ -461,7 +461,8 @@ class HexaViewOperator:
 							self.targetModel.resolveType(targetAttr.type, targetAttr.ann))
 						if not bound:
 							continue
-						entry["bound"] = bound
+						# NOTE: An endpoint comparing a date-time by day takes the day as the bound (DEC0045).
+						entry["bound"] = {"type": "Date"} if item.days else bound
 					filters[item.operator] = entry
 				elif root and not field.other and isinstance(item, ListSort) and source in item.spellings and values is None:
 					table["sorts"][spelling] = item.spellings[source]

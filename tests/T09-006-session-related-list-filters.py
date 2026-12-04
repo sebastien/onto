@@ -32,6 +32,7 @@ Deal
   Provider Text
   State Phase
   Due Date
+  Created DateTime
 
 Staff
   1 Id Integer {key}
@@ -48,6 +49,7 @@ Deal
   Provider Text
   State Phase
   Due Date
+  Created DateTime
 
 Person
 
@@ -70,6 +72,7 @@ Application -isAssignedTo/hasAssignment-> Person
   deals.Provider
   deals.State
   deals.Due
+  deals.Created
   lifecycle.Status
 
 @view Settled(ids: * C/Application.Id)
@@ -107,6 +110,7 @@ Deal -> Deal
   Provider <- Provider
   State <- State
   Due <- Due
+  Created <- Created
 
 Staff -> Person
 """.lstrip()
@@ -127,6 +131,7 @@ Deal <- rows[*].deals[*] {id=id}
   Provider <- provider
   State <- state
   Due <- due
+  Created <- created
 """.lstrip()
 ROWS = [
 	{"id": "a", "name": "A", "adviser": 11, "status": "Current", "deals": [
@@ -146,8 +151,10 @@ def applications(*, detail=False, of="Deal", mapping=MAPPING):
 	binding = loadBinding(CRM, Source("list.bind", BINDING_TEXT.replace("  Deals <- ref(Deal, deals[*].id)\n", "") if detail else BINDING_TEXT))
 	read = ListRead("Crm/Application", [binding],
 		{"method": "POST", "path": "/applications", "body": {"provider": "{provider}", "state": "{state}", "dueFrom": "{dueFrom}",
+			"createdFrom": "{createdFrom}",
 			"adviser": "{adviser}", "advisers": "{advisers}", "assigned": "{assigned}", "status": "{status}", "page": "{page}", "size": "{size}"}},
 		{"provider": ListFilter("Provider", "eq", of=of), "state": ListFilter("State", "eq", of=of), "dueFrom": ListFilter("Due", "gte", of=of),
+			"createdFrom": ListFilter("Created", "gte", of=of, days=True),
 			"adviser": ListFilter("Adviser", "eq", spelling={"value": "{value}"}), "advisers": ListFilter("Adviser", "in"),
 			"assigned": ListFilter("Adviser", "exists"), "status": ListFilter("Status", "eq"),
 			"page": ListPage("number"), "size": ListPage("size")}, total="count")
@@ -188,6 +195,12 @@ def testPredicatesOnOnePopulationMatchTheSameRelatedRow() -> None:
 		{"field": "Lifecycle.Status", "eq": "Current"}, {"field": "Deal.Due", "gte": "2026-12-01"})
 	assert requests[0]["body"] == {"provider": "Bank", "state": "Settled", "status": "Current", "dueFrom": "2026-12-01", "page": 0, "size": 1}
 	assert ([row["key"] for row in result["rows"]], result["total"], result["next"]) == (["b"], 1, None)
+
+
+def testADayFilterOnARelatedDateTimeCompilesToADate() -> None:
+	operator, _ = applications()
+	result = asyncio.run(operator.plan("Applications", {"ids": {"filter": {"field": "Deal.Created", "gte": "2026-12-01"}}}))
+	assert result["steps"][0]["body"]["createdFrom"] == "2026-12-01"
 
 
 def testAConditionedRelatedFieldFiltersThroughItsOwnVocabulary() -> None:
