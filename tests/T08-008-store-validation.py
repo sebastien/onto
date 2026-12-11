@@ -89,6 +89,7 @@ def validate(change: Callable[[dict], None] | None = None):
 
 ACCEPTED = {
 	"the example batch": None,
+	"a year of validity": edit(1, valid="2026"),
 	"an exclusive group's one member": fee({"p": "Card", "v": "4111"}),
 	"a range": fee({"p": "Ages", "v": "18..65"}),
 	"an open range": fee({"p": "Ages", "v": "18.."}),
@@ -128,7 +129,7 @@ REJECTED = {
 	"an invalid at": (edit(4, at="2026-13-01"), "json", None),
 	# Metadata.
 	# NOTE: These two are reported without their statement: Python's text form places them where it cannot tell it.
-	"an invalid valid": (edit(1, valid="2026"), "meta", None),
+	"an invalid valid": (edit(1, valid="2026-13"), "meta", None),
 	"an invalid scale": (fee({"p": "Ages", "v": "18..65", "scale": "5"}), "meta", None),
 	"of on a claim": (edit(4, of="edit:old"), "meta", 4),
 	"a qualifier without a value": (edit(1, unit="kg"), "meta", 1),

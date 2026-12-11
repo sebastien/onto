@@ -6,7 +6,7 @@
  */
 
 import { valueIdentity } from "./functions.js";
-import { clone, compareCodePoints, compareTimestamps, isSet, parseInterval, referenceHandles, timestampValue, valueKey } from "./values.js";
+import { clone, compareDates, compareCodePoints, compareTimestamps, isSet, parseInterval, referenceHandles, timestampValue, valueKey } from "./values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -292,6 +292,8 @@ export function reconcileObservations(model, observations, mode = "lenient") {
 		for (const other of earlier) {
 			const left = claims[other];
 			if (token(left) !== token(right) && meaning(left, registry) !== meaning(right, registry) && overlaps(left, right)) {
+				if (attrOf(left, registry)?.qualifiers?.precision && typeof left.v === "string" && typeof right.v === "string"
+					&& !left.v.includes("..") && !right.v.includes("..") && !compareDates(left.v, right.v)) continue;
 				conflicted.add(index);
 				conflicted.add(other);
 			}

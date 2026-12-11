@@ -22,7 +22,7 @@ from ...functions.runtime import FunctionEvaluator
 from ...inventory.operations import pascalCase
 from ...ontology.model import Attr, Model, Ontology, ResolvedType, TypeExpr
 from ...mapping.model import MappingScope, lookupOf
-from ...mapping.operations import acceptedTypes, contextModel, correspondenceScopes, correspondenceTarget, namedCorrespondenceScope
+from ...mapping.operations import acceptedTypes, contextModel, correspondenceScopes, correspondenceTarget, namedCorrespondenceScope, scopeContextTargets
 from ...referential.operations import policyFor
 from ...text import annotation, lastSegment
 from . import vocabulary as V
@@ -81,6 +81,8 @@ def typeSpec(model: Model, attr: Attr) -> str:
 			return "Decimal"
 		if resolved.builtin == "Duration":
 			return "Duration:iso" if resolved.qualifiers.get("unit", "?") == "?" else "Duration:unit"
+		if resolved.builtin == "Date" and "precision" in resolved.qualifiers:
+			return "Date:" + resolved.qualifiers["precision"]
 		if resolved.builtin in ("Text", "Boolean", "Date", "DateTime"):
 			return resolved.builtin
 	raise CompileError(V.BindingCodes.TypeMismatch, f"Attribute '{attr.name}' has no scalar value type")
@@ -98,7 +100,7 @@ def scalarShape(spec: str) -> AnyValue:
 	if kind == "Boolean":
 		return Bool
 	if kind == "Date":
-		return DateTime & DateOnly
+		return Text if detail and detail != "Day" else DateTime & DateOnly
 	if kind == "DateTime":
 		return DateTime & Timed
 	if kind == "Vocab":
@@ -1102,7 +1104,8 @@ class MappingScopeCompiler:
 			record["valid?"] = derive(V.Valid, self.expression(self.scope.valid))
 		if self.scope.ctx is not None:
 			actual = self.exprType(self.scope.ctx)
-			record["ctx?"] = self.owner.correspond(self.expression(self.scope.ctx), actual.path if actual else None)
+			accepted = scopeContextTargets(self.scope, self.target, candidates)
+			record["ctx?"] = self.owner.correspond(self.expression(self.scope.ctx), actual.path if actual else None, accepted)
 		if self.scope.present is not None:
 			record["present?"] = self.expression(self.scope.present)
 		return record | sections | ({"qualifiers": qualifiers} if qualifiers else {}) | {"source": Location}

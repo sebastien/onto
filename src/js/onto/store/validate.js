@@ -11,7 +11,7 @@
 import { Model, QUALIFIERS, unkeyed } from "../model.js";
 import { claimOrder, compareClaims } from "../observations.js";
 import { StoreError, invalid } from "./errors.js";
-import { RE_DURATION, RE_NAME, RE_PATH, canonicalNumber, compareTimestamps, decimalParts, parseInterval, printText, timestampValue, valueKey } from "../values.js";
+import { RE_DURATION, RE_NAME, RE_PATH, canonicalNumber, dateValue, compareDates, compareTimestamps, decimalParts, parseInterval, referenceHandles, printText, timestampValue, valueKey } from "../values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -158,6 +158,19 @@ function sameMultiset(left, right) {
 	return [...counts.values()].every(count => count === 0);
 }
 
+/** The `[handle, facet]` pairs of the instances `claim` references through a reference, a role or a relation end whose
+ * declared type is a facet (`facetReferences`). */
+function facetReferences(model, data, claim) {
+	if (claim.rel) {
+		const relation = model.relations[claim.rel];
+		return (relation?.participants ?? []).filter(item => model.subjectsByFacet.has(item.type) && (claim.roles?.[item.role] ?? "?") !== "?")
+			.map(item => [claim.roles[item.role], item.type]);
+	}
+	const owner = data.instances[claim.s]?.type;
+	const path = owner && typeof claim.p === "string" ? model.lookup(owner, claim.p)?.ref : undefined;
+	return path && model.subjectsByFacet.has(path) ? referenceHandles(claim.v).map(handle => [handle, path]) : [];
+}
+
 // -----------------------------------------------------------------------------
 //
 // OPERATIONS
@@ -294,7 +307,9 @@ export class BatchValidator {
 			if (!low && !high) throw new Error("A range needs at least one bound");
 			const bounds = [low, high].map(bound => bound ? this.scalar(bound, false, type.element, unit, queue) : null);
 			const key = this.order(type.element);
-			if (key && bounds.every(bound => bound !== null)) {
+			if (type.element.builtin === "Date" && bounds.every(bound => bound !== null)) {
+				if (compareDates(...bounds) === 1) throw new Error(`Range '${text}' has its low bound above its high bound`);
+			} else if (key && bounds.every(bound => bound !== null)) {
 				const [a, b] = bounds.map(key);
 				if (a !== null && b !== null && (typeof a === "number" ? a - b : Array.isArray(a) ? compareTimestamps(a, b) : compareDecimals(a, b)) > 0)
 					throw new Error(`Range '${text}' has its low bound above its high bound`);
@@ -317,7 +332,8 @@ export class BatchValidator {
 			if (text !== "true" && text !== "false") throw new Error(`'${text}' is not a boolean`);
 			return text === "true";
 		}
-		if (builtin === "Date" || builtin === "DateTime") {
+		if (builtin === "Date") return dateValue(text, type.precision);
+		if (builtin === "DateTime") {
 			timestampValue(text);
 			if (text.includes("T") !== (builtin === "DateTime")) throw new Error(`'${text}' is not a ${builtin}`);
 		}
@@ -559,12 +575,23 @@ export class BatchValidator {
 			const loaded = { n, s: claim.s, p: claim.p, ...metaOf({}), ...this.context(facet, line.ctx, n, queue(n)) };
 			if (Object.hasOwn(claim, "v")) {
 				const { qualifiers, conflicts } = this.qualifiers(attr, meta);
-				try { loaded.v = this.value(claim.v, attr, qualifiers.unit, line.spelling, queue(n)); }
+				try {
+					if (meta.precision && (!attr.qualifiers?.precision || !["Year", "Month", "Day"].includes(meta.precision)))
+						throw new Error("Observed precision requires a precision-qualified date and Year, Month or Day");
+					let slot = attr;
+					if (qualifiers.precision) {
+						const type = attr.type?.element ? { ...attr.type, element: { ...attr.type.element, precision: qualifiers.precision } }
+							: { ...attr.type, precision: qualifiers.precision };
+						slot = { ...attr, type };
+					}
+					loaded.v = this.value(claim.v, slot, qualifiers.unit, line.spelling, queue(n));
+				}
 				catch (error) { if (error instanceof JsonError) throw error; throw new Diagnostic("value", error.message, n); }
 				if (conflicts.length) throw new Diagnostic("qualifier", conflicts[0], n);
 			} else if (QUALIFIERS.some(key => Object.hasOwn(meta, key))) throw new Diagnostic("meta", "Measurement qualifiers require a value", n);
 			target.push(loaded);
 		}
+		// A reference typed by a facet needs only an eligible type here; it implies the facet, whose conditions `conditions` applies.
 		for (const [handle, expected, n] of references) {
 			const actual = typeOf(handle);
 			if (!actual || !this.isA(actual, expected)) throw new Diagnostic("type", `'${handle}' is '${actual}', expected '${expected}'`, n);
@@ -638,7 +665,9 @@ export class BatchValidator {
 		}
 	}
 
-	/** A facet `{when=Attr:Value}` claimed by a source stating another value of `Attr` (`checkFacetConditions`). */
+	/** A facet claimed by a source, or implied by its reference typed by the facet, when the source states for the same
+	 * subject another value of a `{when=Attr:Value}` attribute, or a participant of a `{when=Role:Type}` role whose type
+	 * is known not to be `Type` (`checkFacetConditions`). */
 	conditions(claims, data) {
 		const stated = new Map(), facetClaims = [];
 		for (const claim of claims) {
@@ -653,12 +682,39 @@ export class BatchValidator {
 				}
 				continue;
 			}
-			if (facet.when) facetClaims.push([claim, name, facet.when.attr, facet.when.value]);
+			for (const condition of facet.conditions ?? []) facetClaims.push([claim, name, condition]);
 		}
-		for (const [claim, name, attr, value] of facetClaims) {
-			const clash = (stated.get(valueKey([claim.s, source(data, claim), attr])) ?? [])
-				.find(other => conditionText(other.v) !== null && conditionText(other.v) !== value && overlap(claim, other));
-			if (clash) throw new Diagnostic("when", `'${claim.s}' has facet '${name}', which applies when ${attr} is ${value}, but states ${attr} ${conditionText(clash.v)}`, claim.n);
+		// A reference typed by a facet implies the facet on its target, by the same source (spec-01 "Shared subjects").
+		for (const claim of claims) {
+			for (const [handle, path] of facetReferences(this.model, data, claim)) {
+				const actual = data.instances[handle]?.type, name = path.split("/").at(-1);
+				const facet = actual ? this.model.facets(actual).get(name) : undefined;
+				if (facet?.path !== path) continue;
+				const { s, exists, facet: _, p, v, rel, roles, same, distinct, ctx, conflict, ...meta } = claim;
+				for (const condition of facet.conditions ?? []) facetClaims.push([{ ...meta, s: handle, facet: name }, name, condition]);
+			}
+		}
+		// What `other` states against `condition`, as the error spells it; null when it agrees or is not known.
+		const contradiction = (condition, other) => {
+			if (condition.role === undefined) {
+				const text = conditionText(other.v);
+				return text !== null && text !== condition.value ? text : null;
+			}
+			for (const handle of referenceHandles(other.v)) {
+				const actual = data.instances[handle]?.type;
+				// A base of the required type may still specialise into it: only an unrelated type contradicts.
+				if (actual && !this.model.isA(actual, condition.type) && !this.model.isA(condition.type, actual)) return `${handle} of type ${actual}`;
+			}
+			return null;
+		};
+		for (const [claim, name, condition] of facetClaims) {
+			const attr = condition.role ?? condition.attr;
+			for (const other of stated.get(valueKey([claim.s, source(data, claim), attr])) ?? []) {
+				const found = overlap(claim, other) ? contradiction(condition, other) : null;
+				if (found === null) continue;
+				const expected = condition.role === undefined ? condition.value : `of type ${condition.type}`;
+				throw new Diagnostic("when", `'${claim.s}' has facet '${name}', which applies when ${attr} is ${expected}, but states ${attr} ${found}`, claim.n);
+			}
 		}
 	}
 }

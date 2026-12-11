@@ -85,6 +85,7 @@ Customs/Code = C6109|C0808|...
 | --- | --- |
 | `T = Builtin {qualifiers}` | Scalar type |
 | `T = Other` | Alias |
+| `Partial = Date {precision=?}` | Year, year-month or day. Fix precision with `Year`, `Month` or `Day`. |
 | `T = A\|B\|C` | Closed vocabulary |
 | `T = A\|B\|...` | Open vocabulary |
 | `T = {hierarchical}` + tree | Taxonomy |
@@ -95,6 +96,8 @@ Customs/Code = C6109|C0808|...
 | `F of E` + body | Facet of an entity or an association |
 | `F of E {ctx=C}` | Contextual facet: values hold within an instance of `C` |
 | `F of E {when=A:V}` | Conditional facet: applies only to subjects whose `A` is `V` |
+| `F of R {when=Role:T&Other:U}` | Association facet restricted by both participant types |
+| `F of E, T {extensible}` | Shared facet. Add subjects with `G of U {extends=F}`. |
 | `S -verb/inverse-> T L:R` + body | Binary relation |
 | `R(Role: [card] Type, ...)` + body | Association (n-ary relation) |
 | `@map M From -> To` + body | Value map: `exact`, `broader`, `narrower`, `related`; `- V` gives `V` no counterpart. Several lines for one value, or an excluded one, make the map give sets |

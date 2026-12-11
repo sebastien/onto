@@ -78,6 +78,8 @@ def typeJson(resolved: ResolvedType, collection: bool = False) -> dict:
 	result = {"kind": resolved.kind, **{key: value for key in ("builtin", "path") if (value := getattr(resolved, key))}}
 	if resolved.kind == "vocab":
 		result |= {"values": list(resolved.values or []), "open": resolved.open, "hierarchical": resolved.hierarchical, "ordered": resolved.ordered}
+	if resolved.qualifiers.get("precision"):
+		result["precision"] = resolved.qualifiers["precision"]
 	if resolved.qualifiers.get("unit"):
 		result["unit"] = resolved.qualifiers["unit"]
 	if resolved.element is not None:
@@ -127,8 +129,9 @@ def bindingProgramJson(operator: AnyValue, program: AnyValue) -> dict:
 
 
 def lookupJson(lookup: AnyValue) -> dict:
-	"""A lookup step's declaration: the looked-up type and its compared attributes, `[attr, owner attribute]`."""
-	return {"type": lookup.type, "lines": [[line.attr, line.source] for line in lookup.lines]}
+	"""A lookup step's type, compared attributes and optional ranking attribute."""
+	return {"type": lookup.type, "lines": [[line.attr, line.source] for line in lookup.lines],
+		**({"min": lookup.min} if lookup.min is not None else {})}
 
 
 def reachJson(reach: dict) -> dict:

@@ -7,7 +7,7 @@
  */
 
 import { valueIdentity } from "./functions.js";
-import { RE_DURATION, RE_NAME, RE_PATH, canonicalNumber, compareCodePoints, compareTimestamps, decimalParts, isSet, isUnknown, pyJson, pyStrip, sortedByJson, timestampValue } from "./values.js";
+import { RE_DURATION, RE_NAME, RE_PATH, canonicalNumber, dateValue, compareDates, compareCodePoints, compareTimestamps, decimalParts, isSet, isUnknown, pyJson, pyStrip, sortedByJson, timestampValue } from "./values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -70,7 +70,9 @@ function scalar(raw, type) {
 		if (!low && !high) throw new Error("A range needs at least one bound");
 		const bounds = [low, high].map(bound => bound ? scalar(bound, type.element) : null);
 		const key = order(type.element);
-		if (key && bounds.every(bound => bound !== null)) {
+		if (type.element.builtin === "Date" && bounds.every(bound => bound !== null)) {
+			if (compareDates(...bounds) === 1) throw new Error(`Range '${text}' has its low bound above its high bound`);
+		} else if (key && bounds.every(bound => bound !== null)) {
 			const [a, b] = bounds.map(key);
 			if (a !== null && b !== null && compare(a, b) > 0) throw new Error(`Range '${text}' has its low bound above its high bound`);
 		}
@@ -94,7 +96,8 @@ function scalar(raw, type) {
 		if (!["true", "false"].includes(text)) throw new Error(`'${text}' is not a boolean`);
 		return text === "true";
 	}
-	if (["Date", "DateTime"].includes(builtin)) {
+	if (builtin === "Date") return dateValue(text, type.precision);
+	if (builtin === "DateTime") {
 		timestampValue(text);
 		if (text.includes("T") !== (builtin === "DateTime")) throw new Error(`'${text}' is not a ${builtin}`);
 	}

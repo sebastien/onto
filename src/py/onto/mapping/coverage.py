@@ -59,6 +59,8 @@ class MappingCoverage:
 			if steps and (lookup := lookupOf(self.mapping.lookups, steps[0], owner, self.source.model)):
 				# A path through a lookup reads on in the looked-up type; the compared attributes select it, as a condition does
 				compared = [(lookup.type, line.attr) for line in lookup.lines] + [(owner, line.source) for line in lookup.lines]
+				if lookup.min is not None:
+					compared.append((lookup.type, lookup.min))
 				for item, member in compared:
 					for key in self.source.read(item, member.split(".")):
 						self.reads.setdefault(self.source.display(key), []).append((None, "ambiguous" if status == "ambiguous" else "condition", None))

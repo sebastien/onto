@@ -60,6 +60,8 @@
         "objectRole": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
         "ctx": { "$ref": "#/$defs/path" },
         "extends": { "$ref": "#/$defs/path" },
+        "extensible": { "const": true },
+        "precision": { "enum": ["Year", "Month", "Day", "?"] },
         "hierarchical": { "const": true },
         "part": { "const": true }
       },
@@ -144,6 +146,7 @@
           "type": "object", "required": ["kind", "path", "subject"], "additionalProperties": false,
           "properties": {
             "kind": { "const": "facet" }, "path": { "$ref": "#/$defs/path" }, "subject": { "$ref": "#/$defs/path" },
+            "additionalSubjects": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/path" } },
             "attrs": { "$ref": "#/$defs/attrs" }, "ann": { "$ref": "#/$defs/ann" }, "doc": { "$ref": "#/$defs/doc" }
           }
         },

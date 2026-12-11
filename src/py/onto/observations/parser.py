@@ -60,6 +60,8 @@ from .model import (
 	RE_VALUE,
 	Statement,
 	TypeDeclaration,
+	dateBounds,
+	compareDates,
 	timestampValue,
 	useType,
 	typedValueIdentity,
@@ -231,7 +233,9 @@ class ObservationResolver:
 			if text not in ("true", "false"):
 				raise ValueError(f"'{text}' is not a boolean")
 			return text == "true"
-		if builtin in ("Date", "DateTime"):
+		if builtin == "Date":
+			dateBounds(text, resolved.qualifiers.get("precision", "Day"))
+		elif builtin == "DateTime":
 			timestampValue(text)
 			if ("T" in text) != (builtin == "DateTime"):
 				raise ValueError(f"'{text}' is not a {builtin}")
@@ -252,7 +256,10 @@ class ObservationResolver:
 		if not low and not high:
 			raise ValueError("A range needs at least one bound")
 		bounds = [self.scalar(bound, element, loc) if bound else None for bound in (low, high)]
-		if None not in bounds and (order := rangeOrder(element)) is not None:
+		if None not in bounds and element.builtin == "Date":
+			if compareDates(*bounds) == 1:
+				raise ValueError(f"Range '{text}' has its low bound above its high bound")
+		elif None not in bounds and (order := rangeOrder(element)) is not None:
 			left, right = order(bounds[0]), order(bounds[1])
 			if left is not None and right is not None and left > right:
 				raise ValueError(f"Range '{text}' has its low bound above its high bound")
@@ -261,6 +268,10 @@ class ObservationResolver:
 	def value(self, raw: str, attr: Attr, statement: Statement) -> Any:
 		card = attr.card or self.model.defaultCard
 		resolved = useType(self.model, attr, statement.meta)
+		if "precision" in statement.meta:
+			declared = self.model.resolveType(attr.type, attr.ann)
+			if "precision" not in declared.qualifiers or statement.meta["precision"] not in ("Year", "Month", "Day"):
+				raise ValueError("Observed precision requires a precision-qualified date and Year, Month or Day")
 		if raw == "?":
 			return {"unknown": True}
 		if raw == "null":
@@ -450,6 +461,8 @@ class ObservationResolver:
 					target.append(claim)
 				except ValueError as error:
 					self.diag.error("value", str(error), statement.loc)
+		# NOTE: A reference typed by a facet needs only an eligible type here; it implies the facet, whose conditions
+		# `checkFacetConditions` applies.
 		for handle, expected, loc in set(self.references):
 			actual = self.instances.get(handle, {}).get("type")
 			if not actual or not self.model.isA(actual, expected):

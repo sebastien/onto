@@ -16,6 +16,7 @@ from ..ontology import (
 	Ontology,
 	isSymmetric,
 )
+from ..ontology.model import FacetCondition
 from ..text import (
 	Diagnostic,
 	Diagnostics,
@@ -23,6 +24,7 @@ from ..text import (
 	Loc,
 	Source,
 	annotation,
+	lastSegment,
 )
 from .formatter import (
 	renderObservationsLog,
@@ -39,6 +41,8 @@ from .model import (
 	markImplicit,
 	claimOrder,
 	claimSlot,
+	compareDates,
+	referenceHandles,
 	useType,
 	typedValueIdentity,
 	valueKey,
@@ -411,6 +415,12 @@ def reconcileObservations(ontology: Ontology, observations: Observations, mode: 
 			if ("rel" in left) != ("rel" in right) or claimSlot(left) != claimSlot(right):
 				continue
 			if sourceToken(observations, left) != sourceToken(observations, right) and meaning(left, instances) != meaning(right, instances) and overlaps(left, right):
+				# NOTE: Dates of different precision where one refines the other both stand; disjoint dates conflict (spec-02).
+				values = (left.get("v"), right.get("v"))
+				if "p" in left and all(isinstance(value, str) and ".." not in value for value in values):
+					attr = model.lookup(instances[left["s"]]["type"], left["p"])
+					if attr and useType(model, attr, left).builtin == "Date" and compareDates(*values) is None:
+						continue
 				conflicted.update((index, other))
 	claims = [claim | ({"conflict": True} if index in conflicted else {}) for index, claim in enumerate(claims)]
 	return Observations(deepcopy(observations.obs), dict(observations.sources), markImplicit(instances, claims),
@@ -453,13 +463,33 @@ def conditionText(value: object) -> str | None:
 	return ("true" if value else "false") if isinstance(value, bool) else str(value)
 
 
+# NOTE: The keys of a claim that are not its metadata: its subject, its form and the form's operands.
+CLAIM_FORMS = frozenset(("n", "s", "exists", "facet", "p", "v", "rel", "roles", "same", "distinct", "ctx", "conflict"))
+
+
+def facetReferences(model: Model, observations: Observations, claim: Claim) -> list[tuple[str, str]]:
+	"""The `(handle, facet)` pairs of the instances `claim` references through a reference, a role or a relation end
+	whose declared type is a facet."""
+	if "rel" in claim:
+		decl = model.get(claim["rel"])
+		roles = claim.get("roles", {})
+		return [(roles[participant.role], participant.type) for participant in (decl.participants if decl else [])
+			if participant.type in model.subjectsByFacet and roles.get(participant.role, "?") != "?"]
+	owner = observations.instances.get(claim.get("s", ""), {}).get("type")
+	attr = model.lookup(owner, claim["p"]) if isinstance(owner, str) and isinstance(claim.get("p"), str) else None
+	path = model.resolveType(attr.type, attr.ann).path if attr and attr.type else None
+	return [(handle, path) for handle in referenceHandles(claim.get("v"))] if path in model.subjectsByFacet else []
+
+
 def checkFacetConditions(ontology: Ontology, observations: Observations, doc: ObservationsDocument | None = None, witnesses: dict[int, dict[int, Claim]] | None = None) -> list[Diagnostic]:
-	"""Errors for a facet `{when=Attr:Value}` claimed by a source that states another value of `Attr` for the same subject."""
+	"""Errors for a facet claimed by a source, or implied by its reference typed by the facet, when the source states for
+	the same subject another value of a `{when=Attr:Value}` attribute, or a participant of a `{when=Role:Type}` role whose
+	type is known not to be `Type` (spec-01)."""
 	model = Model(ontology)
 	diag = Diagnostics()
 	locations = {statement.n: statement.loc for statement in doc.statements} if doc else {}
 	stated: dict[tuple, list[Claim]] = {}
-	facetClaims: list[tuple[Claim, str, str, str]] = []
+	facetClaims: list[tuple[Claim, str, FacetCondition]] = []
 	for claim in observations.claims:
 		owner = observations.instances.get(claim.get("s", ""), {}).get("type")
 		if not isinstance(owner, str):
@@ -471,18 +501,39 @@ def checkFacetConditions(ontology: Ontology, observations: Observations, doc: Ob
 			if isinstance(path, str):
 				stated.setdefault((claim["s"], sourceToken(observations, claim), path), []).append(claim)
 			continue
-		condition = annotation(facet.ann, "when")
-		if isinstance(condition, str) and ":" in condition:
-			attr, _, value = condition.partition(":")
-			facetClaims.append((claim, name, attr, value))
-	for claim, name, attr, value in facetClaims:
-		clash = next((other for other in stated.get((claim["s"], sourceToken(observations, claim), attr), [])
-			if (text := conditionText(other.get("v"))) is not None and text != value and overlaps(claim, other)), None)
+		facetClaims += [(claim, name, condition) for condition in model.facetConditions(facet, owner)]
+	for claim in observations.claims:
+		for handle, path in facetReferences(model, observations, claim):
+			actual = observations.instances.get(handle, {}).get("type")
+			facet = model.facets(actual).get(lastSegment(path)) if isinstance(actual, str) else None
+			if facet is not None and facet.path == path:
+				# A reference typed by a facet implies the facet on its target, by the same source (spec-01 "Shared subjects").
+				name = lastSegment(path)
+				implied = {"n": claim["n"], "s": handle, "facet": name} | {key: value for key, value in claim.items() if key not in CLAIM_FORMS}
+				facetClaims += [(implied, name, condition) for condition in model.facetConditions(facet, actual)]
+
+	def contradiction(condition: FacetCondition, other: Claim) -> str | None:
+		"""What `other` states against `condition`, as the error spells it; None when it agrees or is not known."""
+		if not condition.role:
+			text = conditionText(other.get("v"))
+			return text if text is not None and text != condition.value else None
+		for handle in referenceHandles(other.get("v")):
+			actual = observations.instances.get(handle, {}).get("type")
+			# NOTE: A base of the required type may still specialise into it: only an unrelated type contradicts.
+			if actual and not model.isA(actual, condition.value) and not model.isA(condition.value, actual):
+				return f"{handle} of type {actual}"
+		return None
+
+	for claim, name, condition in facetClaims:
+		clash = next(((other, found) for other in stated.get((claim["s"], sourceToken(observations, claim), condition.name), [])
+			if overlaps(claim, other) and (found := contradiction(condition, other)) is not None), None)
 		if clash:
-			diag.error("when", f"'{claim['s']}' has facet '{name}', which applies when {attr} is {value}, but states {attr} {conditionText(clash['v'])}",
+			other, found = clash
+			expected = f"of type {condition.value}" if condition.role else condition.value
+			diag.error("when", f"'{claim['s']}' has facet '{name}', which applies when {condition.name} is {expected}, but states {condition.name} {found}",
 				locations.get(claim["n"]))
 			if witnesses is not None:
-				witnesses.setdefault(claim["n"], {})[clash["n"]] = clash
+				witnesses.setdefault(claim["n"], {})[other["n"]] = other
 	return diag.items
 
 

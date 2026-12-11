@@ -1,7 +1,7 @@
 {
   "series": {
     "DEC": {
-      "next": 48,
+      "next": 50,
       "reservations": {
         "1": {
           "identity": "onto:decision:run-semantics",
@@ -169,6 +169,14 @@
         },
         "47": {
           "identity": "onto:decision:source-operations",
+          "state": "assigned"
+        },
+        "48": {
+          "identity": "onto:decision:lookup-rank",
+          "state": "assigned"
+        },
+        "49": {
+          "identity": "onto:decision:scope-context-targets",
           "state": "assigned"
         },
         "5": {

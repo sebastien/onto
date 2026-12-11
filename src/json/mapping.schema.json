@@ -193,7 +193,7 @@
           "$ref": "#/$defs/functions"
         },
         "lookups": {
-          "description": "`@lookup Owner.Name -> Type`: the one instance of `Type` whose compared attributes equal the owner's.",
+          "description": "`@lookup Owner.Name -> Type`: find an instance by matching attributes and an optional minimum ranking value.",
           "type": "array",
           "items": {
             "type": "object",
@@ -208,6 +208,9 @@
               },
               "type": {
                 "$ref": "#/$defs/path"
+              },
+              "min": {
+                "$ref": "#/$defs/attrPath"
               },
               "lines": {
                 "type": "array",

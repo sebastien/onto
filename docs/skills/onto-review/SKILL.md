@@ -90,9 +90,8 @@ step 5.
 
 - A finding needs the rule, the place and the consequence: what goes wrong when
   a new value, source, country or product line arrives.
-- Check the rule's DO form is expressible. For partial dates and multiple
-  supertypes onto has only a workaround (see `rules/values.md` 2.4 and
-  `rules/relations.md` 7.2): report the workaround, not the ideal.
+- Check precision, shared facet eligibility and association role conditions
+  against the declarations in the model.
 - An element with `{check=…}` or `{status=assumed}` is already flagged by its
   author: report it as an open decision, not a defect.
 - Do not report style that `onto fmt` fixes, or what `onto check` rejects.

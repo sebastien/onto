@@ -31,7 +31,9 @@ from .model import (
 	SECTIONS,
 	TypeExpr,
 	ViewLine,
+	associationRoles,
 	vocabularyValues,
+	withRoleTypes,
 )
 
 # -----------------------------------------------------------------------------
@@ -110,6 +112,7 @@ class Printer:
 	def __init__(self, ontology: Ontology):
 		self.namer = Namer(ontology.namespace, ontology.uses)
 		self.short = self.namer
+		self.roles = associationRoles(ontology.decls)
 
 	def typeName(self, path: str) -> str:
 		"""Use an alias when `path` would otherwise look like a built-in type."""
@@ -176,7 +179,8 @@ class Printer:
 		if decl.kind == "entity":
 			return self.AnnotationJoin([self.typeName(decl.path), f"< {short(decl.base)}" if decl.base else ""] + self.tail(decl.ann))
 		if decl.kind == "facet":
-			return self.AnnotationJoin([f"{self.typeName(decl.path)} of {short(decl.subject)}"] + self.tail(decl.ann))
+			return self.AnnotationJoin([f"{self.typeName(decl.path)} of {', '.join(map(short, decl.subjects))}"]
+				+ self.tail(withRoleTypes(decl, self.roles, short)))
 		if decl.kind == "view":
 			param = decl.viewInput
 			many = "* " if param and param.many else ""
@@ -309,7 +313,7 @@ def encodeOntology(ontology: Ontology, ids: dict[str, str] | None) -> dict[str, 
 		if item.kind == "entity":
 			return compact({**common, "base": item.base, "attrs": attrs(item.attrs), **tail})
 		if item.kind == "facet":
-			return compact({**common, "subject": item.subject, "attrs": attrs(item.attrs), **tail})
+			return compact({**common, "subject": item.subject, "additionalSubjects": item.additionalSubjects or None, "attrs": attrs(item.attrs), **tail})
 		if item.kind == "view":
 			if item.viewInput:
 				populations = [compact({"name": p.name, "type": p.type, "parent": p.parent or None, "via": p.via or None,

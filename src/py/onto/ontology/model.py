@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import re
 from dataclasses import (
 	dataclass,
@@ -42,13 +43,15 @@ ANNOTATION_PLACES: dict[str, set[str] | None] = {
 	"objectRole": {"binary"},
 	"ctx": {"facet"},
 	"when": {"facet"},
-	"extends": {"vocabulary"},
+	"extensible": {"facet"},
+	"extends": {"vocabulary", "facet"},
 	"ordered": {"vocabulary"},
 	"hierarchical": {"vocabulary"},
 	"cur": {"type", "attribute"},
 	"unit": {"type", "attribute"},
 	"period": {"type", "attribute"},
 	"scale": {"type", "attribute"},
+	"precision": {"type", "attribute"},
 	"status": None,
 	"cards": {"attribute"},
 	"history": {"attribute"},
@@ -68,7 +71,7 @@ LAYERINGS = ("declared",)
 HEADER_DEFAULTS = {"card": "?", "cards": "stated", "rel": "*:*"}
 IDENTIFIERS = ("key", "narrow", "broad", "none")
 MATCHES = ("exact", "broader", "narrower", "related")
-QUALIFIERS = ("cur", "unit", "period", "scale")
+QUALIFIERS = ("cur", "unit", "period", "scale", "precision")
 CARDS = ("1", "?", "+", "*")
 STATUSES = ("stated", "inferred", "assumed")
 PATH_KEYS = ("context", "ctx", "extends")
@@ -79,7 +82,7 @@ SECTIONS = {"domain": 0, "type": 1, "entity": 2, "facet": 2, "relation": 3, "map
 DECL_MEMBERS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 	"type": ((), ("def", "fields", "ann", "doc")),
 	"entity": ((), ("base", "attrs", "ann", "doc")),
-	"facet": (("subject",), ("attrs", "ann", "doc")),
+	"facet": (("subject",), ("additionalSubjects", "attrs", "ann", "doc")),
 	"relation": (("participants",), ("arrow", "attrs", "ann", "doc")),
 	"domain": ((), ("doc",)),
 	"map": (("from", "to", "lines"), ("ann", "doc")),
@@ -96,7 +99,7 @@ RE_MAP = re.compile(r"@map\s+(\S+)\s+(\S+)\s+->\s+(\S+)")
 RE_MAP_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*)\s+([a-z]+)\s+([A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*)")
 RE_MAP_EXCLUSION = re.compile(r"-\s+([A-Za-z_][A-Za-z0-9_]*(?:/[A-Za-z_][A-Za-z0-9_]*)*)")
 RE_TYPE_DECL = re.compile(r"([^\s=(]+)\s*=\s*(.*)")
-RE_FACET_DECL = re.compile(r"(\S+)\s+of\s+(\S+)")
+RE_FACET_DECL = re.compile(r"(\S+)\s+of\s+([^\s,]+(?:\s*,\s*[^\s,]+)*)")
 RE_ARROW_DECL = re.compile(
 	r"(\S+)\s+-([A-Za-z_][A-Za-z0-9_]*)(?:/([A-Za-z_][A-Za-z0-9_]*))?->\s+(\S+)(?:\s+(\S+))?"
 )
@@ -274,6 +277,21 @@ class Decl:
 	mapTo: str | None = None
 	# NOTE: Derived from a `{history}` attribute when the ontology is validated; never written in normal form or JSON.
 	generated: bool = False
+	additionalSubjects: list[str] = field(default_factory=list)
+
+	@property
+	def subjects(self) -> list[str]:
+		return [self.subject, *self.additionalSubjects] if self.subject else []
+
+
+@dataclass(frozen=True, slots=True)
+class FacetCondition:
+	"""One `&`-joined term of a facet's `{when=...}` on one subject (spec-01): `Attr:Value` tests the subject's attribute,
+	`Role:Type` the type of an association's participant, `value` then holding the type's full path."""
+
+	name: str
+	value: str
+	role: bool = False
 
 
 @dataclass(slots=True)
@@ -345,6 +363,29 @@ def vocabularyValues(values: list[str], ordered: bool = False) -> list[str]:
 # -----------------------------------------------------------------------------
 
 
+def conditionTerms(text: str) -> list[tuple[str, str]]:
+	"""The terms of a facet's `{when=A:V&B:W}` as `[(A, V), (B, W)]`; a term without `:` has an empty value."""
+	return [(name, value) for name, _, value in (term.partition(":") for term in text.split("&"))]
+
+
+def associationRoles(decls: list[Decl]) -> dict[str, set[str]]:
+	"""Each association's role names, by path."""
+	return {decl.path: {participant.role for participant in decl.participants} for decl in decls if isAssociation(decl)}
+
+
+def withRoleTypes(decl: Decl, roles: dict[str, set[str]], convert: Callable[[str], str]) -> Annotations:
+	"""`decl`'s annotations, `convert` applied to the type of each `Role:Type` term of its `{when=...}`; `roles` gives
+	each association's role names. Used to store those types as full paths and to print them shortest."""
+	condition = annotation(decl.ann, "when")
+	if decl.kind != "facet" or not isinstance(condition, str):
+		return decl.ann
+	terms = [
+		f"{name}:{convert(value) if isPath(value) and any(name in roles.get(subject, ()) for subject in decl.subjects) else value}"
+		for name, value in conditionTerms(condition)
+	]
+	return [(key, "&".join(terms) if key == "when" else value) for key, value in decl.ann]
+
+
 def unkeyed(path: str) -> str:
 	"""An attribute path without its element keys: `Phones[Mobile].Number` is `Phones.Number`."""
 	return RE_ELEMENT_KEY.sub("", path) if "[" in path else path
@@ -357,9 +398,18 @@ class Model:
 		self.ontology = ontology
 		self.index: dict[str, Decl] = {decl.path: decl for decl in ontology.decls}
 		self.facetsBySubject: dict[str, list[Decl]] = {}
+		# NOTE: Every facet, shared or not, maps to its eligible subjects (extensions included): any facet may type a
+		# reference, a participant or a relation end (spec-01 "Shared subjects"), and `isA` reads eligibility from here.
+		self.subjectsByFacet: dict[str, list[str]] = {}
 		for decl in ontology.decls:
-			if decl.kind == "facet" and decl.subject:
-				self.facetsBySubject.setdefault(decl.subject, []).append(decl)
+			if decl.kind != "facet":
+				continue
+			target = annotation(decl.ann, "extends")
+			facet = self.get(target) if isinstance(target, str) else decl
+			if facet and facet.kind == "facet":
+				self.subjectsByFacet.setdefault(facet.path, []).extend(decl.subjects)
+				for subject in decl.subjects:
+					self.facetsBySubject.setdefault(subject, []).append(facet)
 		header = dict(ontology.header)
 		self.defaultCard = header.get("card", "?")
 		self.defaultCounts = header.get("rel", "*:*")
@@ -441,7 +491,21 @@ class Model:
 		known = self.ancestors.get(path)
 		if known is None:
 			known = self.ancestors[path] = frozenset(self.lineage(path))
+		if ancestor in self.subjectsByFacet:
+			return path == ancestor or any(subject in known for subject in self.subjectsByFacet[ancestor])
 		return ancestor in known
+
+	def isRole(self, subject: str, name: str) -> bool:
+		"""Whether `name` is a role of association `subject`; a role and an attribute never share a name."""
+		decl = self.get(subject)
+		return isAssociation(decl) and any(participant.role == name for participant in decl.participants)
+
+	def facetConditions(self, facet: Decl, subject: str) -> list[FacetCondition]:
+		"""The terms of `facet`'s `{when=...}` on `subject`: a role's name makes a type test, any other a value test."""
+		condition = annotation(facet.ann, "when")
+		if not isinstance(condition, str):
+			return []
+		return [FacetCondition(name, value, self.isRole(subject, name)) for name, value in conditionTerms(condition)]
 
 	def entityAttrs(self, path: str) -> dict[str, Attr]:
 		"""Attributes of entity `path` by name, including inherited ones."""
@@ -628,7 +692,7 @@ class Model:
 				current = attr.type
 				continue
 			decl = self.get(current.path)
-			if decl and decl.kind == "entity":
+			if decl and (decl.kind == "entity" or decl.path in self.subjectsByFacet):
 				resolved = ResolvedType("entity", path=decl.path)
 				break
 			if decl and decl.kind == "relation":
@@ -656,6 +720,8 @@ class Model:
 		for name in QUALIFIERS:
 			values = [value for pairs in sources if isinstance(value := annotation(pairs, name), str)]
 			fixed = [value for value in values if not value.startswith("?")]
+			if name == "precision" and values and resolved.builtin != "Date":
+				resolved.conflicts.append("precision requires Date")
 			if values:
 				resolved.qualifiers[name] = fixed[0] if fixed else "?"
 			if other := next((value for value in fixed if value != fixed[0]), None):

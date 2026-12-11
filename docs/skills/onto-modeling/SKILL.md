@@ -105,12 +105,11 @@ Each file gives the rule, a DON'T and a DO in onto. Load the one you need.
 | [rules/domains.md](rules/domains.md) | 8.1–8.6 Dependency direction, placement, layers |
 | [rules/source-bias.md](rules/source-bias.md) | 9.1–9.6 Records, system state, workarounds, raw values |
 
-## Known gaps in onto
+## Precision and shared roles
 
-Two shapes have no direct form yet; the rule files give the workaround.
-
-- No partial date: alias `Text` once, with the format in its doc. (2.4)
-- Single inheritance: chain the supertypes, most generic at the root. (7.2)
+- Use `Date {precision=?}` for dates of varying precision. (2.4)
+- Declare a shared facet for a capability spanning unrelated subjects. (7.2)
+- Restrict an association facet by participant type with `{when=Role:Type}`.
 
 ## When a rule does not fit
 

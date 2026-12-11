@@ -90,7 +90,7 @@ def testDeclarationsSayWhatValidationNeeds() -> None:
 	assert (FACTS["types"]["Shop/Delivery"].get("event"), ORDER.get("event")) == (True, None)
 	assert FACTS["structs"]["Shop/Phone"]["key"] == "Use"
 	gift, = FACTS["facets"]["Shop/Order"]
-	assert gift["when"] == {"attr": "Kind", "value": "Gift"}
+	assert gift["conditions"] == [{"attr": "Kind", "value": "Gift"}]
 
 
 def testWithoutValidationTheFactsAreTheViewBundlesOnes() -> None:

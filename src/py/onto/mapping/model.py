@@ -77,7 +77,7 @@ class MappingLookupLine:
 
 @dataclass(slots=True)
 class MappingLookup:
-	"""`@lookup Owner.Name -> Type`: the one instance of `Type` whose compared attributes equal the owner's (spec-04 Lookups)."""
+	"""A lookup by matching attributes, optionally choosing the instance with the lowest integer rank (spec-04)."""
 
 	owner: str
 	name: str
@@ -85,6 +85,7 @@ class MappingLookup:
 	lines: list[MappingLookupLine] = field(default_factory=list)
 	doc: str | None = None
 	loc: Loc | None = None
+	min: str | None = None
 
 
 def lookupOf(lookups: list[MappingLookup], name: object, source: str, model: Model) -> MappingLookup | None:

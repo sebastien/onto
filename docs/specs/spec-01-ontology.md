@@ -226,7 +226,7 @@ through other namespaces; an unresolved name is an error.
 | `T =` + body | Structure: named fields, no identity of its own |
 | `T =` (no body) | Type with unspecified detail |
 | `E` / `E < Base` + optional body | Entity / specialisation |
-| `F of E` + optional body | Facet `F` of entity or association `E` |
+| `F of E, ...` + optional body | Facet `F` of one or more entities or associations |
 | `R(Role: [card] Type, ...)` + optional body | Relation |
 | `S -verb[/inverse]-> T [L:R]` + optional body | Binary relation (shorthand) |
 | `@domain D` | Domain |
@@ -417,9 +417,8 @@ attributes belong in facets.
 entity or association `E`, applicable to some of its instances. A facet:
 
 - shares its subject's identity; it is not a separate instance;
-- has exactly one subject (v1): an entity, and then it applies to its
-  specialisations, or an association (an n-ary relation). Binary relations have
-  no facets;
+- lists one or more distinct subjects. Each is an entity including its
+  specialisations, or an association. Binary relations have no facets.
 - may live in any namespace, which records the contributing domain;
 - is addressed on its subject by the last segment of its path. That segment must
   be unique among the subject's facets (including inherited ones) and must not
@@ -428,6 +427,27 @@ entity or association `E`, applicable to some of its instances. A facet:
 Facet attributes are always addressed through the facet:
 `Person.Investor.RiskTolerance`, `Income.IncomeTreatment.IsIncluded`. Two
 facets may therefore declare attributes with the same name.
+
+#### Shared subjects
+
+`Subject of Party, Account {extensible}` declares a shared facet.
+`FilingSubject of Case {extends=Subject}` in another domain adds an eligible
+subject. Only an explicitly extensible facet accepts additions. An extension
+contributes subjects only. The original facet supplies its name, fields and
+conditions for every subject. JSON retains the first `subject` and lists any
+remaining paths in `additionalSubjects`.
+
+A facet can type a reference, association participant or either end of a
+binary relation. The handle retains its concrete type, which must be an
+eligible subject. A reference typed by a facet implies the facet on its
+target, by the referencing claim's source and over its validity; no facet
+claim is needed. The implied facet is not written as a claim: it is checked,
+and the facet's [conditions](#conditional-facets) apply to it as to a facet
+claim, so a value or a participant the same source states against them is an
+error, while one another source states is not. Resolve inverse verbs on all
+eligible subjects and check verb ambiguity across their combined lineages,
+including extensions. A view can still select one concrete endpoint family.
+A shared or extensible facet's generated history relation starts at the facet.
 
 #### Conditional facets
 
@@ -455,6 +475,15 @@ with a conditional facet per variant.
   its attributes) on a subject for which it states another value of `Attr`,
   over overlapping `valid=` periods, is an error (`when`). `null` and `?` are not
   values. Different sources disagreeing are reconciled as usual.
+
+For an association role, `{when=Position:Property/Property}` tests the
+participant's type. The role name distinguishes this from an attribute
+test. The type must be compatible with the role's declared type. Join
+conditions with `&` for conjunction, as in
+`{when=Asset:House&Owner:Person}`. Check every known member of a collection
+role. An incompatible participant invalidates the claim even when another
+role is unknown. A missing participant or an unspecialised base defers that
+check until type information is available, including after identity joins.
 
 #### Contextual facets
 
@@ -661,13 +690,15 @@ Keys, in normal-form order:
 | `context` | binary relation | The n-ary relation carrying the link's state; written shortest, stored as a full path |
 | `subjectRole`, `objectRole` | context-backed binary relation | Role names on the context selecting the subject and object |
 | `ctx` | facet | Entity or association whose instances the facet's values hold within ([contextual facets](#contextual-facets)); written shortest, stored as a full path |
-| `when` | facet | `Attr:Value`: the facet applies only to subjects whose `Attr` is `Value` ([conditional facets](#conditional-facets)) |
-| `extends` | named vocabulary | Open vocabulary whose values this one adds to ([extensions](#extensions)); written shortest, stored as a full path |
+| `when` | facet | `Attr:Value` or `Role:Type`, joined by `&` for conjunction ([conditional facets](#conditional-facets)); a role's type written shortest, stored as a full path |
+| `extensible` | facet | Allows additional subjects via facet extensions |
+| `extends` | facet or named vocabulary | Extensible facet receiving subjects, or open vocabulary whose values this one adds to ([extensions](#extensions)); written shortest, stored as a full path |
 | `ordered` | vocabulary | Value order is meaningful |
 | `hierarchical` | vocabulary | Values are taxonomy paths; prefixes are ancestors |
 | `cur` | type, attribute | Currency code, `?`, or `?:V` to take it per value from vocabulary `V` |
 | `unit` | type, attribute | Unit, `?`, or `?:V` |
 | `period` | type, attribute | Reporting/payment basis (`Month`, `Year`, ...), `?`, or `?:V` |
+| `precision` | Date type or attribute | `Year`, `Month`, `Day` or `?` inferred from each value. Unqualified dates require a day. |
 | `scale` | type, attribute | Percent scale `1` or `100`, or `?` |
 | `status` | any | `stated`, `inferred`, `assumed` |
 | `cards` | attribute | Evidence status of this attribute's cardinality, overriding `@ontology cards=` |
@@ -681,7 +712,7 @@ Keys, in normal-form order:
 | `page` | rooted view, population line | A list view's default page size; a population read that many instances at a time ([rooted views](#rooted-views)) |
 | `max` | rooted view | The largest page a list view's queries may ask for ([rooted views](#rooted-views)) |
 
-**Measurement qualifiers** (`cur`, `unit`, `period`, `scale`) belong on type
+**Measurement qualifiers** (`cur`, `unit`, `period`, `scale`, `precision`) belong on type
 declarations and are inherited through aliases and uses. A use may fill a `?` but
 must not contradict a fixed value. Qualifiers do not cascade into structure fields.
 

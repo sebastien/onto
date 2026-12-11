@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from .formatter import Printer, normaliseOntology
-from .model import HEADER_DEFAULTS, Ontology
+from .model import HEADER_DEFAULTS, Model, Ontology
 from .operations import ontologyToJson
 
 # -----------------------------------------------------------------------------
@@ -38,6 +38,7 @@ class Element:
 def ontologyElements(ontology: Ontology) -> dict[str, Element]:
 	"""Index normalized declarations, attributes, roles and vocabulary values."""
 	normal = normaliseOntology(ontology)
+	model = Model(normal)
 	printer = Printer(normal)
 	# NOTE: Diff paths and rendered references are independent of file-local aliases.
 	printer.short = lambda path: path
@@ -69,13 +70,14 @@ def ontologyElements(ontology: Ontology) -> dict[str, Element]:
 				f"{member} {role['card']} {role['type']}", path, role["role"],
 			)
 		# NOTE: Facet attributes use their public Subject.Facet.Attr address (spec-01).
-		attrOwner = f"{decl.subject}.{path.rsplit('/', 1)[-1]}" if decl.kind == "facet" else path
-		for attr, encodedAttr in zip(decl.fields or [] if decl.kind == "type" else decl.attrs, encoded.get("fields", encoded.get("attrs", []))):
-			member = f"{attrOwner}.{attr.name}"
-			attrData = {"kind": "attribute", **{key: value for key, value in encodedAttr.items() if key != "name"}}
-			elements[member] = Element(attrData, printer.attr(replace(attr, name=member)).strip(), path, attr.name)
-			if "type" in attrData:
-				vocabulary(member, attrData["type"])
+		owners = [f"{base}.{path.rsplit('/', 1)[-1]}" for base in model.subjectsByFacet.get(path, [])] if decl.kind == "facet" else [path]
+		for attrOwner in owners:
+			for attr, encodedAttr in zip(decl.fields or [] if decl.kind == "type" else decl.attrs, encoded.get("fields", encoded.get("attrs", []))):
+				member = f"{attrOwner}.{attr.name}"
+				attrData = {"kind": "attribute", **{key: value for key, value in encodedAttr.items() if key != "name"}}
+				elements[member] = Element(attrData, printer.attr(replace(attr, name=member)).strip(), path, attr.name)
+				if "type" in attrData:
+					vocabulary(member, attrData["type"])
 	return elements
 
 

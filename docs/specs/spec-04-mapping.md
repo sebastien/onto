@@ -518,7 +518,7 @@ deliberately not bound, for [coverage](#coverage). `reason` is required.
   <args> => <result>
 @map <Name> <From> -> <To> [{annotations}] [-- doc]
   <FromValue> <match> <ToValue> [-- doc]
-@lookup <Owner>.<Name> -> <Type> [-- doc]
+@lookup <Owner>.<Name> -> <Type> [{min=<Attr>}] [-- doc]
   <Attr> <- <Attr> [-- doc]
 <FromType> -> <ToType> [{name=<Name>, into=<expr>, present=<expr>, when=<condition>, ctx=<expr>, valid=<expr>}] [-- doc]
   <target> <- <expr> [{when=<condition>, src=<path>, as=<Type>, name=<Name>, cur=<expr>, period=<expr>, reverse, candidate}] [-- doc]
@@ -532,6 +532,10 @@ resolve against `From` and targets against `To`, as in spec-01 name resolution;
 function names resolve as described in [Functions](#resolution). In a file's
 `@map`, `From` resolves against the `From` ontology and `To` against the `To`
 ontology.
+
+A mapping scope's `ctx` translates source references through the context type
+required by its contextual target facets. When several facets share a compatible
+context type, the most specific declared type guides the translation.
 
 A mapping may span several files, like an ontology: the files with the same
 `@mapping From -> To` header form one mapping, parsed as a whole before it is
@@ -751,10 +755,17 @@ CnaIndividual -> Residence
   conflicting values: a gap, `Mapping.ReferenceAmbiguous`, never the first;
   a condition reading through such a lookup holds for none of them, so its
   line demands nothing.
+- With `{min=Attr}`, several matches resolve to the instance with the unique
+  lowest value of `Attr`, a single-valued, non-contextual integer attribute
+  of `Type`. Integer ranks compare numerically, including exponent notation.
+  A single match needs no ranking value. If any of several matches lacks a
+  known, unconflicted ranking value or several share the minimum, the
+  lookup is ambiguous. Numeric order applies regardless of handle or document
+  order.
 - Unlike `ref(S, Key)`, a lookup names no implicit instance: it finds only what
   the input holds. A rooted view therefore reads the rows it looks up: a line
   reading through a lookup needs a read supplying both types' compared
-  attributes ([spec-06](spec-06-hexa.md#rooted-retrieval)).
+  attributes and any ranking attribute ([spec-06](spec-06-hexa.md#rooted-retrieval)).
 - Values read through a lookup keep their own provenance. Lines reading through
   a lookup are lossy under reversal. Coverage counts the compared attributes as
   read by a condition, and each path read through the lookup as the path it

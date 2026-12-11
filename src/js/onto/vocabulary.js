@@ -10,7 +10,7 @@ import { Any, Bool, DateOnly, DateTime, Decimal, Gap, Num, Text, Timed, codec, c
 import { Transform } from "hexa/template.js";
 import { Codec, compileShape } from "hexa/shape.js";
 import { FunctionEvaluator, arithmetic, joinText, patternFormat, patternParse, splitText } from "./functions.js";
-import { ABSENT_VALUE, RE_DURATION, UNKNOWN, decimalText, decodeKey, handleOf, isAbsent, isRef, isSet, isUnknown, parseInterval, timestampValue, uniqueByJson, sortedByJson } from "./values.js";
+import { ABSENT_VALUE, RE_DURATION, UNKNOWN, decimalText, decodeKey, handleOf, isAbsent, isRef, isSet, isUnknown, parseInterval, dateValue, timestampValue, uniqueByJson, sortedByJson } from "./values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -132,7 +132,11 @@ function readValue(value, spec) {
 			if (typeof value === "boolean") return value;
 			if (value === "true" || value === "false") return value === "true";
 		} else if (kind === "Date" || kind === "DateTime") {
-			if (typeof value === "string" && value.includes("T") === (kind === "DateTime")) { timestampValue(value); return value; }
+			if (typeof value === "string" && value.includes("T") === (kind === "DateTime")) {
+				if (kind === "Date") return dateValue(value, detail || "Day");
+				timestampValue(value);
+				return value;
+			}
 		} else if (kind === "Duration") {
 			if (detail === "iso") { if (typeof value === "string" && RE_DURATION.test(value)) return value; }
 			else return decimalText(value);

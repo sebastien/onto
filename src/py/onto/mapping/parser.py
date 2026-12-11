@@ -65,7 +65,7 @@ def mappingAnnotations(text: str | None, allowed: tuple[str, ...]) -> dict[str, 
 			result[key] = value
 		elif key == "when":
 			result[key] = parseCondition(value, binding=False)
-		elif key == "src" and RE_ATTR_PATH.fullmatch(value):
+		elif key in ("src", "min") and RE_ATTR_PATH.fullmatch(value):
 			result[key] = value
 		elif key == "as" and isPath(value):
 			result["asType"] = value
@@ -122,8 +122,9 @@ def readMappingJson(data: Any) -> Mapping:
 		raise ValueError("lookups must be an array")
 	isAttrPath = lambda text: bool(RE_ATTR_PATH.fullmatch(text))  # noqa: E731
 	for item in value.get("lookups", []):
-		item = jsonObject(item, ("owner", "name", "type", "lines"), ("doc",))
-		lookup = MappingLookup(jsonString(item["owner"], isPath), jsonString(item["name"], isName), jsonString(item["type"], isPath), doc=readDoc(item))
+		item = jsonObject(item, ("owner", "name", "type", "lines"), ("doc", "min"))
+		lookup = MappingLookup(jsonString(item["owner"], isPath), jsonString(item["name"], isName), jsonString(item["type"], isPath),
+			min=jsonString(item["min"], isAttrPath) if "min" in item else None, doc=readDoc(item))
 		if not isinstance(item["lines"], list) or not item["lines"]:
 			raise ValueError("A lookup compares at least one attribute")
 		for line in item["lines"]:
@@ -255,9 +256,11 @@ def parseMapping(source: Source) -> MappingDocument:
 				doc.maps.append(current)
 			elif match := re.fullmatch(r"@lookup\s+(\S+)\s+->\s+(\S+)", body):
 				owner, _, name = match[1].rpartition(".")
-				if not owner or not isName(name) or annotations is not None:
+				if not owner or not isName(name):
 					raise ValueError("Invalid lookup: @lookup Owner.Name -> Type")
-				current = MappingLookup(qualifyPath(owner, doc.fromNamespace, doc.uses), name, qualifyPath(match[2], doc.fromNamespace, doc.uses), doc=docText, loc=line.loc)
+				ann = mappingAnnotations(annotations, ("min",))
+				current = MappingLookup(qualifyPath(owner, doc.fromNamespace, doc.uses), name, qualifyPath(match[2], doc.fromNamespace, doc.uses),
+					min=ann.get("min"), doc=docText, loc=line.loc)
 				if any((item.owner, item.name) == (current.owner, current.name) for item in doc.lookups):
 					raise ValueError(f"Duplicate lookup '{match[1]}'")
 				doc.lookups.append(current)

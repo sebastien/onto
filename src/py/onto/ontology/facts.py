@@ -86,11 +86,15 @@ def modelJson(model: Model, validation: bool = False) -> dict:
 			relations[decl.path] = {"verb": decl.arrow.verb, **({"inverse": decl.arrow.inverse} if decl.arrow.inverse else {}),
 				"participants": participants(decl), **({"symmetric": True} if isSymmetric(decl) else {}), "attrs": attrs(decl.path, decl.attrs), **event(decl)}
 		elif decl.kind == "facet" and decl.subject:
-			when = annotation(decl.ann, "when") if checks else None
-			attr, _, value = when.partition(":") if isinstance(when, str) else ("", "", "")
-			facets.setdefault(decl.subject, []).append({"name": lastSegment(decl.path), "path": decl.path,
-				**({"ctx": annotation(decl.ann, "ctx")} if annotation(decl.ann, "ctx") else {}), "attrs": attrs(decl.path, decl.attrs),
-				**({"when": {"attr": attr, "value": value}} if attr else {})})
+			for subject in model.subjectsByFacet.get(decl.path, []):
+				entry = {"name": lastSegment(decl.path), "path": decl.path, "attrs": attrs(decl.path, decl.attrs)}
+				if ctx := annotation(decl.ann, "ctx"):
+					entry["ctx"] = ctx
+				# NOTE: `{when=...}` terms on this subject: `{attr, value}` tests a value, `{role, type}` a participant's type.
+				if checks and (conditions := model.facetConditions(decl, subject)):
+					entry["conditions"] = [{"role": term.name, "type": term.value} if term.role else {"attr": term.name, "value": term.value}
+						for term in conditions]
+				facets.setdefault(subject, []).append(entry)
 		elif decl.kind == "type" and decl.fields is not None:
 			key = next((field.name for field in decl.fields if annotation(field.ann, "key")), None) if checks else None
 			structs[decl.path] = {"fields": attrs(decl.path, decl.fields), **({"key": key} if key else {})}

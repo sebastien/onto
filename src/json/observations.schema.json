@@ -98,13 +98,8 @@
     "time": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})?)?$" },
     "interval": {
       "description": "A time point or an interval with at least one endpoint; calendar validity is checked by the loader.",
-      "anyOf": [
-        { "$ref": "#/$defs/time" },
-        {
-          "type": "string",
-          "pattern": "^(?!\\.\\.$)(\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})?)?)?\\.\\.(\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})?)?)?$"
-        }
-      ]
+      "type": "string",
+      "pattern": "^(?!\\.\\.$)((\\d{4}(-\\d{2})?|\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})?)?)|(\\d{4}(-\\d{2})?|\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})?)?)?\\.\\.(\\d{4}(-\\d{2})?|\\d{4}-\\d{2}-\\d{2}(T\\d{2}:\\d{2}(:\\d{2}(\\.\\d+)?)?(Z|[+-]\\d{2}:\\d{2})?)?)?)$"
     },
     "ref": {
       "type": "object", "required": ["ref"], "additionalProperties": false,
@@ -176,6 +171,7 @@
         "cur": { "$ref": "#/$defs/token" },
         "unit": { "$ref": "#/$defs/token" },
         "period": { "$ref": "#/$defs/token" },
+        "precision": { "enum": ["Year", "Month", "Day"] },
         "scale": { "$ref": "#/$defs/token" },
         "conflict": { "const": true }
       }

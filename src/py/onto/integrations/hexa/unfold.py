@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any as AnyValue
 
 from hexa.combinators import Policy, collect, each, lift, pipe, project, stage
@@ -261,7 +262,18 @@ class Unfolder:
 				else:
 					table.setdefault(tuple(row), []).append(candidate)
 			self.lookupTables[id(lookup)] = table
-		return self.lookupTables[id(lookup)].get(tuple(key)) or None
+		candidates = self.lookupTables[id(lookup)].get(tuple(key))
+		if lookup.min is None or candidates is None or len(candidates) < 2:
+			return candidates
+		ranks = {}
+		for candidate in candidates:
+			claims = self.index.claims(candidate, lookup.min, None)
+			values = {claim["v"] for claim in claims if isinstance(claim.get("v"), str)}
+			if len(values) != 1 or any(claim.get("conflict") for claim in claims):
+				return candidates
+			ranks[candidate] = Decimal(values.pop())
+		lowest = min(ranks.values())
+		return [candidate for candidate, rank in ranks.items() if rank == lowest]
 
 	def verb(self, handle: str, segment: AnyValue, children: dict, pointer: str, meta: dict, conflicts: dict, context: str | None = None) -> dict | None:
 		"""Unfold related instances for a verb, recording relation provenance."""

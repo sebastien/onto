@@ -54,11 +54,11 @@ Note -concerns/isConcernOf-> Subject
 Task -concerns/isConcernOf-> Subject
 ```
 
-Workaround, until onto has more: specialisation is single, so two unrelated
-supertypes cannot both be bases. Put the most generic one at the root of the
-chain (`Car < Asset`, `Asset < Subject`). When no chain fits, keep the generic
-relation on the root and leave the gap as `{check=supertype}`. Registered in
-`TODO.md` ("Modeling gaps").
+For unrelated subjects, use a multi-subject facet such as
+`Subject of Customer, Order, Shipment`. Mark it `{extensible}` when later
+domains should be able to contribute subjects. A reference to the facet can
+use any eligible instance directly; it implies the facet, and the facet's
+conditions apply.
 
 ## 7.3 A relation with attributes is an association
 

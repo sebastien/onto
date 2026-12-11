@@ -41,7 +41,10 @@ Address
   Application Advice
   Street Text
   Years Integer
+  Position Integer
   Kind Text
+Review of Address {ctx=Advice}
+  Rank Integer
 Note
   Individual Individual
 """)])
@@ -122,6 +125,50 @@ def mapped(extra="", text=MAPPING, *, state=STATE):
 # EXECUTION
 #
 # -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("first", "second"), [
+	("10", "2"), ("1e1", "2"), ("0", "-1.2e1"), ("9007199254740993", "9007199254740992"),
+	("1e9007199254740993", "1e9007199254740992"),
+])
+def test_lookup_selects_the_unique_numeric_minimum_and_preserves_the_source(first, second):
+	text = MAPPING.replace("Home -> Address --", "Home -> Address {min=Position} --")
+	home = HOME + f"  Position {first}\n"
+	other = f"""@src q=fixture:current
+@src q
+Address_8:Address
+  Client Client_9
+  Application Advice_2
+  Street Current home
+  Position {second}
+"""
+	claims, log, report = mapped(home + other, text)
+	assert not report.gaps
+	assert claims["Street"]["v"] == "Current home"
+	assert log["sources"][claims["Street"]["src"]] == "fixture:current"
+	mapping = load(text)
+	exported = mappingToJson(mapping)
+	assert exported["lookups"][0]["min"] == "Position"
+	schemaValidator("mapping").validate(exported)
+	assert "{min=Position}" in printMapping(mappingFromJson(SOURCE, TARGET, exported))
+
+
+@pytest.mark.parametrize("other_position", ["  Position 10\n", "  Position 1e1\n", "",
+	"  Position 2\n@src o=fixture:other\n@src o\nAddress_8.Position 3\n"])
+def test_lookup_with_an_unknown_minimum_stays_ambiguous(other_position):
+	text = MAPPING.replace("Home -> Address --", "Home -> Address {min=Position} --")
+	home = HOME.replace("  Street 123 Park Lane", "  Street 123 Park Lane\n  Position 10")
+	other = "Address_8:Address\n  Client Client_9\n  Application Advice_2\n  Street Other\n" + other_position
+	claims, _, report = mapped(home + other, text)
+	assert "Street" not in claims
+	assert {gap.reason for gap in report.gaps} == {"Mapping.ReferenceAmbiguous"}
+
+
+def test_a_single_lookup_match_does_not_need_a_rank():
+	text = MAPPING.replace("Home -> Address --", "Home -> Address {min=Position} --")
+	claims, _, report = mapped(HOME, text)
+	assert not report.gaps
+	assert claims["Street"]["v"] == "123 Park Lane"
 
 
 def test_the_one_row_of_the_same_client_and_analysis_is_read_through_the_lookup():
@@ -250,6 +297,8 @@ def test_text_and_json_round_trip():
 
 @pytest.mark.parametrize("change", [
 	("@lookup Individual.Home", "@lookup Individual.Situation"),  # the owner's own attribute
+	("Home -> Address --", "Home -> Address {min=Street} --"),  # no numeric ranking
+	("Home -> Address --", "Home -> Address {min=Review.Rank} --"),  # no context for ranking
 	("  Client <- Client\n", "  Client <- Situation\n"),  # values of different types
 	("  Client <- Client\n", "  Owner <- Client\n"),  # no such attribute
 	("Application <- Advice\n  Client <- Client\n", ""),  # no line
@@ -341,8 +390,8 @@ ADDRESSES = """Address <- addresses[*] {id=id}
 """
 
 
-def plan(binding):
-	mapping = loadMapping(SOURCE, VIEW, Source("m.map", MAPPING))
+def plan(binding, text=MAPPING):
+	mapping = loadMapping(SOURCE, VIEW, Source("m.map", text))
 	reads = {"Personal": ViewRead(ViewInput("clientId", "S/Client", "Id"), [loadBinding(SOURCE, Source("p.bind", binding))])}
 	access = SimpleNamespace(rootHandle=lambda param, value, target: f"Person_S_2FClient_2F{value}", fetch=lambda step, value: None)
 	operator = HexaViewOperator(HexaMappingOperator(SOURCE, VIEW, mode="lenient"), mapping, reads, access)
@@ -352,6 +401,14 @@ def plan(binding):
 def test_a_view_reads_the_rows_it_looks_up():
 	assert plan(PERSONAL + ADDRESSES)["fields"] == {"residences.Street": "Personal"}
 	missing = plan(PERSONAL)
+	assert missing["fields"] == {"residences.Street": None}
+	assert [gap["reason"] for gap in missing["gaps"]] == ["SelectionRequest.NotSupplied"]
+
+
+def test_a_ranked_lookup_requires_the_ranking_attribute_in_a_rooted_read():
+	text = MAPPING.replace("Home -> Address --", "Home -> Address {min=Position} --")
+	assert plan(PERSONAL + ADDRESSES + "  Position <- position\n", text)["fields"] == {"residences.Street": "Personal"}
+	missing = plan(PERSONAL + ADDRESSES, text)
 	assert missing["fields"] == {"residences.Street": None}
 	assert [gap["reason"] for gap in missing["gaps"]] == ["SelectionRequest.NotSupplied"]
 

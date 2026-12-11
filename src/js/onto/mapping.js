@@ -12,7 +12,7 @@ import { Policy, collect, each, lift, pipe, project } from "hexa/combinators.js"
 import { Registry } from "./program.js";
 import { ClaimsBuilder, cleanValue, named, namedStage, registerFunctions } from "./stages.js";
 import { conditionHolds, isPresent, reasonCode, textOf } from "./vocabulary.js";
-import { clone, compareCodePoints, compareTimestamps, handleOf, intersectIntervals as intersect, isAbsent, isSet, isUnknown, valueKey } from "./values.js";
+import { RE_DECIMAL, clone, compareCodePoints, compareTimestamps, handleOf, intersectIntervals as intersect, isAbsent, isSet, isUnknown, valueKey } from "./values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -175,6 +175,24 @@ function comparedValue(value) {
 	return `${isObject(value) && Object.hasOwn(value, "ref") ? "ref:" : "text:"}${text}`;
 }
 
+/** Compare canonical integer claims without expanding powers of ten or rounding large exponents. */
+function integerRank(value) {
+	const [, sign, mantissa, exponent = "0"] = RE_DECIMAL.exec(value);
+	const [whole, fraction = ""] = mantissa.split(".");
+	const digits = (whole + fraction).replace(/^0+/, "");
+	return {
+		sign: !digits ? 0 : sign === "-" ? -1 : 1,
+		size: BigInt(exponent) + BigInt(digits.length - fraction.length),
+		digits: digits.replace(/0+$/, ""),
+	};
+}
+
+function compareRanks(a, b) {
+	if (a.sign !== b.sign) return a.sign - b.sign;
+	if (a.size !== b.size) return a.sign * (a.size < b.size ? -1 : 1);
+	return a.sign * compareCodePoints(a.digits, b.digits);
+}
+
 /** Turn scope instances into trees limited to the scope's reach, with metadata tables and conflicts. */
 class Unfolder {
 	/** `named`: source handle → {program scope: target} its named scope lines emitted (`{name=N}` references). */
@@ -274,7 +292,23 @@ class Unfolder {
 			}
 			this.lookupTables.set(tableKey, table);
 		}
-		return this.lookupTables.get(tableKey).get(JSON.stringify(key)) ?? null;
+		const candidates = this.lookupTables.get(tableKey).get(JSON.stringify(key)) ?? null;
+		if (lookup.min == null || candidates === null || candidates.length < 2) return candidates;
+		const winners = [];
+		let lowest;
+		for (const candidate of candidates) {
+			const claims = this.index.claims(candidate, lookup.min, null);
+			const values = new Set(claims.map(claim => claim.v).filter(value => typeof value === "string"));
+			if (values.size !== 1 || claims.some(claim => claim.conflict)) return candidates;
+			const rank = integerRank(values.values().next().value);
+			const order = lowest === undefined ? -1 : compareRanks(rank, lowest);
+			if (order < 0) {
+				lowest = rank;
+				winners.length = 0;
+			}
+			if (order <= 0) winners.push(candidate);
+		}
+		return winners;
 	}
 
 	roles(segment) {

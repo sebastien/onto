@@ -221,11 +221,36 @@ export function compareTimestamps(left, right) {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
-/** Return `[start, end]` timestamps for a point or `start..end`; an open bound is null. */
+/** Check a date's calendar validity and precision without filling in missing components (`dateBounds` in Python). */
+export function dateValue(text, precision = "Day") {
+	if (!/^\d{4}(?:-\d{2}(?:-\d{2})?)?$/.test(text)) throw new Error(`Invalid date '${text}'`);
+	const actual = { 4: "Year", 7: "Month", 10: "Day" }[text.length];
+	if (precision !== "?" && precision !== actual) throw new Error(`Expected ${precision} precision for '${text}'`);
+	try { parseInterval(text); }
+	catch { throw new Error(`Invalid date '${text}'`); }
+	return text;
+}
+
+/** Strict chronological ordering, or null for unequal dates with overlapping bounds. */
+export function compareDates(left, right) {
+	const [a, b] = parseInterval(dateValue(left, "?")), [c, d] = parseInterval(dateValue(right, "?"));
+	if (left === right) return 0;
+	return compareTimestamps(b, c) < 0 ? -1 : compareTimestamps(a, d) > 0 ? 1 : null;
+}
+
 export function parseInterval(text) {
 	const parts = text.includes("..") ? text.split("..") : [text, text];
 	if (parts.length !== 2 || !parts.some(Boolean)) throw new Error(`Invalid interval '${text}'`);
-	const [start, end] = parts.map(part => part ? timestampValue(part) : null);
+	const [start, end] = parts.map((part, i) => {
+		if (!part) return null;
+		if (/^\d{4}$/.test(part)) part += i ? "-12" : "-01";
+		if (/^\d{4}-\d{2}$/.test(part)) {
+			const first = timestampValue(part + "-01");
+			if (!i) return first;
+			part += "-" + daysInMonth(Number(part.slice(0, 4)), Number(part.slice(5)));
+		}
+		return timestampValue(part);
+	});
 	if (start && end && compareTimestamps(start, end) > 0) throw new Error(`Reversed interval '${text}'`);
 	return [start, end];
 }

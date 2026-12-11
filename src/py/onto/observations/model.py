@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from calendar import monthrange
 import json
 import re
 from dataclasses import (
@@ -277,12 +278,43 @@ def canonicalNumber(text: str) -> str:
 	return value + (f"e{int(exponent)}" if exponent and int(exponent) else "")
 
 
+def dateBounds(text: str, precision: str = "?") -> tuple[str, str]:
+	"""A date's inclusive calendar bounds, checking its validity and its `precision` (`?` for any); the claim keeps the
+	original spelling (`dateValue` in JavaScript)."""
+	if not re.fullmatch(r"[0-9]{4}(?:-[0-9]{2}(?:-[0-9]{2})?)?", text):
+		raise ValueError(f"Invalid date '{text}'")
+	actual = {4: "Year", 7: "Month", 10: "Day"}[len(text)]
+	if precision not in ("?", actual):
+		raise ValueError(f"Expected {precision} precision for '{text}'")
+	try:
+		if actual == "Year":
+			date(int(text), 1, 1)
+			return text + "-01-01", text + "-12-31"
+		if actual == "Month":
+			start = date.fromisoformat(text + "-01")
+			return start.isoformat(), f"{text}-{monthrange(start.year, start.month)[1]}"
+		date.fromisoformat(text)
+		return text, text
+	except ValueError:
+		raise ValueError(f"Invalid date '{text}'") from None
+
+
+def compareDates(left: str, right: str) -> int | None:
+	"""Partial order. A narrower date within a broader one is a refinement, never a tie."""
+	a, b = dateBounds(left)
+	c, d = dateBounds(right)
+	if left == right:
+		return 0
+	return -1 if b < c else 1 if a > d else None
+
+
 def parseInterval(text: str) -> tuple[Fraction | None, Fraction | None]:
 	"""Parse a point or open/closed interval; reject impossible dates and reversed bounds."""
 	parts = text.split("..") if ".." in text else [text, text]
 	if len(parts) != 2 or not any(parts):
 		raise ValueError(f"Invalid interval '{text}'")
-	start, end = (timestampValue(part) if part else None for part in parts)
+	start, end = (timestampValue(dateBounds(part)[i] if len(part) < 10 else part) if part else None
+		for i, part in enumerate(parts))
 	if start and end and start > end:
 		raise ValueError(f"Reversed interval '{text}'")
 	return start, end

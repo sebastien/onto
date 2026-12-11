@@ -82,20 +82,6 @@ identities (spec-05) and operations (spec-10).
     (`domain/decision:ListReadKeys+042`), and conditional lines beyond a map's
     own attribute (`domain/decision:ConditionalLineFilters+043`).
 
-## Modeling gaps
-
-Shapes the modeling rules ask for that onto cannot express yet. The modeling
-skill (`docs/skills/onto-modeling`) documents a workaround for each; remove it
-from the rule file when the gap closes. Each decision entry holds the proposal
-and its open questions.
-
-- **Partial dates** (rule 2.4): a `precision` qualifier on `Date`
-  (`domain/decision:PartialDates+011`).
-- **More than one supertype** (rules 7.2 and 4.6): multi-subject facets,
-  preferred to multiple inheritance (`domain/decision:MultipleSupertypes+012`).
-- **Facets limited by a participant's type**: `{when=Participant:Type}` on
-  facets of associations (`domain/decision:FacetParticipantCondition+014`).
-
 ## Elsewhere
 
 - hexa: a runner for vocabulary examples; onto's `vocabularyConformance()`

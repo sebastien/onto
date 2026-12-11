@@ -98,15 +98,21 @@ def resolveViewField(model: Model, owner: str, member: str, *, target: str | Non
 		raise ValueError(f"invalid field {path}")
 	if member and member[0].islower():
 		found = [(r, inv) for r, inv in model.verbs(owner, member)
-			if (not target or r.participants[int(not inv)].type == target)
+			if (not target or r.participants[int(not inv)].type == target
+				or r.participants[int(not inv)].type in model.subjectsByFacet and model.isA(target, r.participants[int(not inv)].type))
 			and (not endpoint or model.isA(endpoint, r.participants[int(not inv)].type))]
 		if len(found) != 1:
 			raise ValueError(f"expected one directed relation at {path}")
 		r, inverse = found[0]
 		a, b = r.participants[::-1] if inverse else r.participants
-		if not target and len(model.verbs(owner, member)) > 1:
+		if not target and endpoint and b.type in model.subjectsByFacet:
+			# Keep a typed hop specific even when several endpoint families share a verb.
+			target = next((base for base in model.lineage(endpoint) if base in model.subjectsByFacet[b.type]), None)
+			if target:
+				path += "." + short(target)
+		elif not target and len(model.verbs(owner, member)) > 1:
 			path += "." + short(b.type)
-		return Field(owner, member, path, b.type, r.path, (a.role, b.role), linkContext(r, (a.role, b.role)))
+		return Field(owner, member, path, target or b.type, r.path, (a.role, b.role), linkContext(r, (a.role, b.role)))
 	attr = model.lookup(owner, member)
 	if not attr or target:
 		raise ValueError(f"unknown view field {path}")
@@ -314,30 +320,31 @@ def viewLinks(model: Model, owner: str) -> list[tuple[str, str, str]]:
 	"""The links a population of `owner` can bind another population by, `(direction, member, type)` as a view line writes
 	them (spec-06 View reach): binary verbs either way, association roles and reference attributes either way, each to its
 	declared type or a type specialising it. Each resolves as a view's population line resolves it."""
-	lineage = model.lineage(owner)
 	found, forward = [], []
 	for decl in model.ontology.decls:
 		if decl.kind == "relation" and decl.arrow:
 			subject, target = decl.participants
-			if subject.type in lineage:
+			if model.isA(owner, subject.type):
 				found.append(("->", decl.arrow.verb, target.type))
-			if target.type in lineage:
+			if model.isA(owner, target.type):
 				found.append(("<-", decl.arrow.verb, subject.type))
 		elif isAssociation(decl):
 			if decl.path == owner:
 				found += [("->", participant.role, participant.type) for participant in decl.participants]
-			found += [("<-", participant.role, decl.path) for participant in decl.participants if participant.type in lineage]
+			found += [("<-", participant.role, decl.path) for participant in decl.participants if model.isA(owner, participant.type)]
 		if decl.kind == "entity" or isAssociation(decl):
 			for member, kind in viewAttributes(model, decl.path):
 				if kind.kind in ("entity", "relation") and kind.path:
-					if kind.path in lineage:
+					if model.isA(owner, kind.path):
 						found.append(("<-", member, decl.path))
 					if decl.path == owner:
 						forward.append(("->", member, kind.path))
 	types = [decl.path for decl in model.ontology.decls if decl.kind == "entity" or isAssociation(decl)]
 	links = []
 	for direction, member, declared in dict.fromkeys([*found, *forward]):
-		for kind in [declared, *(path for path in types if path != declared and model.isA(path, declared))]:
+		# NOTE: The declared type first, then its specialisations; a facet type binds only the entities it applies to.
+		kinds = [path for path in types if model.isA(path, declared)]
+		for kind in sorted(kinds, key=lambda path: path != declared):
 			# NOTE: As `RootedView` binds `kind = parent -> member` (or `<- member`).
 			subject, other = (kind, owner) if direction == "<-" else (owner, kind)
 			try:

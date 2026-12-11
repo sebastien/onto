@@ -109,7 +109,8 @@ def printMapping(mapping: Mapping) -> str:
 		lines += ["", withDoc(f"@map {decl.path} {left(decl.mapFrom)} -> {right(decl.mapTo)}" + (" " + ann if ann else ""), decl.doc)]
 		lines += [printer.mapLine(line, indent="  ") for line in decl.mapLines]
 	for lookup in sorted(mapping.lookups, key=lambda item: (item.owner, item.name)):
-		lines += ["", withDoc(f"@lookup {left(lookup.owner)}.{lookup.name} -> {left(lookup.type)}", lookup.doc)]
+		rank = f" {{min={lookup.min}}}" if lookup.min is not None else ""
+		lines += ["", withDoc(f"@lookup {left(lookup.owner)}.{lookup.name} -> {left(lookup.type)}{rank}", lookup.doc)]
 		lines += [withDoc(f"  {line.attr} <- {line.source}", line.doc) for line in sorted(lookup.lines, key=lambda item: item.attr)]
 	for scope in sorted(mapping.scopes, key=lambda item: (item.source, item.target, item.name or "")):
 		lines += ["", withDoc(f"{left(scope.source)} -> {right(scope.target)}" + annotations(scope, ("name", "into", "present", "when", "ctx", "valid")), scope.doc)]
@@ -135,7 +136,8 @@ def mappingToJson(mapping: Mapping) -> dict[str, Any]:
 	if mapping.maps:
 		data["maps"] = encodeOntology(normaliseOntology(Ontology(namespace=mapping.fromNamespace, decls=mapping.maps)), None)["decls"]
 	if mapping.lookups:
-		data["lookups"] = [{"owner": item.owner, "name": item.name, "type": item.type, **({"doc": item.doc} if item.doc is not None else {}),
+		data["lookups"] = [{"owner": item.owner, "name": item.name, "type": item.type, **({"min": item.min} if item.min is not None else {}),
+			**({"doc": item.doc} if item.doc is not None else {}),
 			"lines": [{"attr": line.attr, "from": line.source, **({"doc": line.doc} if line.doc is not None else {})} for line in sorted(item.lines, key=lambda line: line.attr)]}
 			for item in sorted(mapping.lookups, key=lambda item: (item.owner, item.name))]
 	scopes = []

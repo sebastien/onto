@@ -30,6 +30,7 @@ from .model import (
 	LAYERINGS,
 	Attr,
 	Decl,
+	FacetCondition,
 	IDENTIFIERS,
 	MULTI,
 	Model,
@@ -72,6 +73,8 @@ def checkAnnotations(model: Model, ann: Annotations, places: set[str], loc: Loc 
 			diag.error("annotation", "kind must be event or state", loc)
 		elif key in ("status", "cards") and value not in STATUSES:
 			diag.error("annotation", f"{key} must be stated, inferred or assumed", loc)
+		elif key == "precision" and value not in ("Year", "Month", "Day", "?"):
+			diag.error("annotation", "precision must be Year, Month, Day or ?", loc)
 		elif key == "scale" and value not in ("1", "100", "?"):
 			diag.error("annotation", "scale must be 1, 100 or ?", loc)
 		elif key in QUALIFIERS and isinstance(value, str) and value.startswith("?:"):
@@ -111,18 +114,24 @@ def checkAnnotations(model: Model, ann: Annotations, places: set[str], loc: Loc 
 				diag.error("reference", f"ctx must name an entity or an n-ary relation: '{value}'", loc)
 
 
-def checkFacetCondition(model: Model, decl: Decl, condition: object, diag: Diagnostics) -> None:
-	"""`{when=Attr:Value}`: a single-valued, non-derived scalar attribute of the subject, and a value of its type."""
-	attrPath, colon, value = condition.partition(":") if isinstance(condition, str) else ("", "", "")
-	attr = model.lookup(decl.subject, attrPath) if colon and attrPath and value else None
-	if attr is None or attrPath.split(".")[0] in model.facets(decl.subject):
-		diag.error("annotation", f"when must be Attr:Value, Attr an attribute of '{decl.subject}': '{condition}'", decl.loc)
+def checkFacetCondition(model: Model, subject: str, decl: Decl, condition: FacetCondition, diag: Diagnostics) -> None:
+	"""One term of a facet's `{when=...}` on `subject`: `Role:Type` names a type specialising the role's; `Attr:Value` a
+	single-valued, non-derived scalar attribute of the subject, and a value of its type."""
+	name, value = condition.name, condition.value
+	if condition.role:
+		role = next(participant for participant in model.get(subject).participants if participant.role == name)
+		if not model.get(value) or not model.isA(value, role.type):
+			diag.error("annotation", f"Role '{name}' requires a subtype of '{role.type}', got '{value}'", decl.loc)
+		return
+	attr = model.lookup(subject, name) if name and value else None
+	if attr is None or name.split(".")[0] in model.facets(subject):
+		diag.error("annotation", f"when must be Attr:Value or Role:Type, Attr an attribute of '{subject}': '{name}:{value}'", decl.loc)
 		return
 	resolved = model.resolveType(attr.type, attr.ann)
 	if attr.derived or (attr.card or model.defaultCard) in MULTI or resolved.kind not in ("builtin", "vocab"):
-		diag.error("annotation", f"when needs a single-valued, observed scalar attribute: '{attrPath}'", decl.loc)
+		diag.error("annotation", f"when needs a single-valued, observed scalar attribute: '{name}'", decl.loc)
 	elif resolved.kind == "vocab" and not resolved.open and value not in (resolved.values or []):
-		diag.error("annotation", f"when value '{value}' is not a value of '{attrPath}'", decl.loc)
+		diag.error("annotation", f"when value '{value}' is not a value of '{name}'", decl.loc)
 	elif resolved.kind == "builtin" and resolved.builtin == "Boolean" and value not in ("true", "false"):
 		diag.error("annotation", f"when value '{value}' is not a boolean", decl.loc)
 
@@ -189,7 +198,7 @@ def checkType(model: Model, type: TypeExpr | None, ann: Annotations, loc: Loc | 
 	elif type.attr:
 		if not model.lookup(type.path, type.attr):
 			diag.error("reference", f"{what}: unknown attribute '{type.path}.{type.attr}'", loc)
-	elif decl.kind not in ("type", "entity") and not isAssociation(decl):
+	elif decl.kind not in ("type", "entity") and not isAssociation(decl) and decl.path not in model.subjectsByFacet:
 		kind = "binary relation" if decl.arrow else decl.kind
 		diag.error("reference", f"{what}: '{type.path}' is a {kind}, not a type, entity or association", loc)
 
@@ -332,7 +341,7 @@ def validateRelation(model: Model, decl: Decl, diag: Diagnostics) -> None:
 	roles: set[str] = set()
 	for participant in decl.participants:
 		target = model.get(participant.type)
-		if not target or (target.kind != "entity" and not isAssociation(target)):
+		if not target or (target.kind != "entity" and not isAssociation(target) and target.path not in model.subjectsByFacet):
 			diag.error("reference", f"Participant of '{decl.path}' is not an entity or association: '{participant.type}'", decl.loc)
 		if participant.role in roles:
 			diag.error("duplicate", f"Duplicate role '{participant.role}' in '{decl.path}'", decl.loc)
@@ -410,7 +419,7 @@ def declRefs(decl: Decl) -> list[tuple[str, Loc | None]]:
 	elif decl.kind == "map":
 		refs += [(path, decl.loc) for path in (decl.mapFrom, decl.mapTo) if path]
 	else:
-		refs += [(path, decl.loc) for path in (decl.base, decl.subject) if path]
+		refs += [(path, decl.loc) for path in (decl.base, *decl.subjects) if path]
 		refs += [(participant.type, decl.loc) for participant in decl.participants]
 		refs += attrRefs(decl.attrs)
 	refs += [(path, decl.loc) for path in annRefs(decl.ann)]
@@ -457,7 +466,12 @@ def checkLayering(model: Model, diag: Diagnostics) -> None:
 		own = later(*ends) if decl.kind == "relation" and decl.arrow else domainOf(decl.path)
 		if not own:
 			continue
-		for path, loc in declRefs(decl):
+		refs = declRefs(decl)
+		if decl.kind == "facet":
+			# A role condition's type is a reference too: a facet must not reach into a later domain through it.
+			refs += [(path, decl.loc) for path in dict.fromkeys(
+				condition.value for subject in decl.subjects for condition in model.facetConditions(decl, subject) if condition.role)]
+		for path, loc in refs:
 			target = domainOf(path)
 			if target and rank[target] > rank[own]:
 				diag.error(
@@ -495,27 +509,41 @@ def checkOntology(model: Model, diag: Diagnostics, keyModels: Sequence[Model] = 
 				if facet and facet.subject != decl.path:
 					diag.error("collision", f"'{decl.path}.{attr.name}' collides with inherited facet '{facet.path}'", attr.loc)
 		elif decl.kind == "facet":
-			subject = model.get(decl.subject)
-			if not subject or (subject.kind != "entity" and not isAssociation(subject)):
-				diag.error("reference", f"Facet subject is not an entity or association: '{decl.subject}'", decl.loc)
+			extends = annotation(decl.ann, "extends")
+			if extends is not None:
+				target = model.get(extends) if isinstance(extends, str) else None
+				if not target or target.kind != "facet" or annotation(target.ann, "extensible") is not True:
+					diag.error("extends", f"'{decl.path}' must extend an extensible facet", decl.loc)
+				if decl.attrs or any(k in ("when", "ctx", "extensible") for k, _ in decl.ann):
+					diag.error("extends", "A facet extension adds only subjects", decl.loc)
 				continue
-			if (condition := annotation(decl.ann, "when")) is not None:
-				checkFacetCondition(model, decl, condition, diag)
+			if annotation(decl.ann, "extensible") not in (None, True):
+				diag.error("annotation", "extensible is a flag", decl.loc)
+			subjects = model.subjectsByFacet.get(decl.path, [])
+			if len(set(subjects)) != len(subjects):
+				diag.error("duplicate", f"Repeated subject of '{decl.path}'", decl.loc)
+			condition = annotation(decl.ann, "when")
+			if condition is not None and not isinstance(condition, str):
+				diag.error("annotation", "when must be Attr:Value or Role:Type, joined by &", decl.loc)
 			name = lastSegment(decl.path)
-			if name in model.ownNames(decl.subject):
-				diag.error("collision", f"Facet '{name}' collides with an attribute or role of '{decl.subject}'", decl.loc)
-			clash = [
-				other
-				for path in model.lineage(decl.subject)
-				for other in model.facetsOf(path)
-				if other is not decl and lastSegment(other.path) == name
-			]
-			if clash:
-				diag.error("collision", f"Facet name '{name}' is used twice on '{decl.subject}'", decl.loc)
-			checkAttrs(
-				model, decl, decl.attrs,
-				lambda facet=decl: {attr.name for attr in facet.attrs} | model.ownNames(facet.subject), diag,
-			)
+			valid = []
+			for path in subjects:
+				subject = model.get(path)
+				if not subject or (subject.kind != "entity" and not isAssociation(subject)):
+					diag.error("reference", f"Facet subject is not an entity or association: '{path}'", decl.loc)
+					continue
+				valid.append(path)
+				for term in model.facetConditions(decl, path):
+					checkFacetCondition(model, path, decl, term, diag)
+				if name in model.ownNames(path):
+					diag.error("collision", f"Facet '{name}' collides with an attribute or role of '{path}'", decl.loc)
+				if any(other is not decl and lastSegment(other.path) == name
+						for base in model.lineage(path) for other in model.facetsOf(base)):
+					diag.error("collision", f"Facet name '{name}' is used twice on '{path}'", decl.loc)
+			# NOTE: Attributes are checked once, whatever the number of subjects; a dependency may name only what every
+			# subject has.
+			shared = set.intersection(*(model.ownNames(path) for path in valid)) if valid else set()
+			checkAttrs(model, decl, decl.attrs, lambda: {attr.name for attr in decl.attrs} | shared, diag)
 		elif decl.kind == "relation":
 			validateRelation(model, decl, diag)
 		elif decl.kind == "view":
@@ -548,7 +576,8 @@ def checkOntology(model: Model, diag: Diagnostics, keyModels: Sequence[Model] = 
 			uses.append((obj, decl.arrow.inverse, subject, decl))
 
 	def related(a: str, b: str) -> bool:
-		return model.isA(a, b) or model.isA(b, a)
+		return any(model.isA(left, right) or model.isA(right, left)
+			for left in model.subjectsByFacet.get(a, [a]) for right in model.subjectsByFacet.get(b, [b]))
 
 	for i, (fromA, verbA, toA, declA) in enumerate(uses):
 		for fromB, verbB, toB, declB in uses[i + 1 :]:
@@ -645,15 +674,16 @@ def expandHistory(ontology: Ontology, diag: Diagnostics) -> None:
 				diag.error("collision", f"'{where}' collides with a generated history attribute of the same name", attr.loc)
 				continue
 			path = f"{owner.path}/{attr.name}Change"
-			# NOTE: Relations do not start from facets: a facet's history hangs off its subject.
-			subject = owner.subject if owner.kind == "facet" and owner.subject else owner.path
+			# Keep the original path for single-subject facets. Shared histories need every eligible subject.
+			shared = owner.additionalSubjects or annotation(owner.ann, "extensible")
+			subject = owner.subject if owner.kind == "facet" and not shared else owner.path
 			relation = arrowPath(subject, "hasChange", path)
 			if clash := next((name for name in (path, relation) if name in occupied), None):
 				diag.error("collision", f"'{clash}' generated by '{where} {{history}}' collides with an existing name", attr.loc)
 				continue
 			occupied.update((path, relation))
 			layer = annotation(owner.ann, "layer")
-			if layer is None and owner.kind == "facet":
+			if layer is None and owner.kind == "facet" and not shared:
 				layer = next((annotation(item.ann, "layer") for item in ontology.decls if item.path == owner.subject), None)
 			name = lastSegment(owner.path)
 			valueAnn = [(key, value) for key, value in attr.ann if key in QUALIFIERS or key in ("ordered", "hierarchical")]

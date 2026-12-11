@@ -20,7 +20,7 @@ from hexa.shapes import Any, Bool, DateOnly, DatePattern, DateTime, Decimal, Dec
 
 from ...functions.model import FunctionResult
 from ...functions.runtime import FunctionEvaluator, patternFormat, patternParse
-from ...observations.model import RE_DURATION, timestampValue, canonicalNumber, parseInterval
+from ...observations.model import RE_DURATION, dateBounds, timestampValue, canonicalNumber, parseInterval
 
 # -----------------------------------------------------------------------------
 #
@@ -247,7 +247,10 @@ def readValue(value: AnyValue, spec: str) -> AnyValue:
 				return value == "true"
 		elif kind in ("Date", "DateTime"):
 			if isinstance(value, str) and ("T" in value) == (kind == "DateTime"):
-				timestampValue(value)
+				if kind == "Date":
+					dateBounds(value, detail or "Day")
+				else:
+					timestampValue(value)
 				return value
 		elif kind == "Duration":
 			if detail == "iso":

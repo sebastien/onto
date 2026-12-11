@@ -70,6 +70,8 @@ from .model import (
 	ViewLine,
 	ViewPopulation,
 	arrowPath,
+	associationRoles,
+	withRoleTypes,
 )
 
 # -----------------------------------------------------------------------------
@@ -289,10 +291,10 @@ def parseDeclaration(line: Line, ctx: OntologyParseContext) -> Decl | None:
 		return Decl(kind="type", path=path, definition=parseTypeExpr(match.group(2), ctx, loc, annotation(ann, "hierarchical") is True), ann=ann, doc=doc, loc=loc)
 	if match := RE_FACET_DECL.fullmatch(text):
 		path = resolveDeclared(match.group(1), ctx, loc)
-		subject = resolvePath(match.group(2), ctx, loc)
-		if not path or not subject:
+		subjects = [resolvePath(name.strip(), ctx, loc) for name in match.group(2).split(",")]
+		if not path or not all(subjects):
 			return None
-		return Decl(kind="facet", path=path, subject=subject, ann=ann, doc=doc, loc=loc)
+		return Decl(kind="facet", path=path, subject=subjects[0], additionalSubjects=subjects[1:], ann=ann, doc=doc, loc=loc)
 	if match := RE_ARROW_DECL.fullmatch(text):
 		subjectName, verb, inverse, objectName, counts = match.groups()
 		subject = resolvePath(subjectName, ctx, loc)
@@ -706,6 +708,7 @@ def declFromJson(value: Any, what: str) -> Decl:
 		decl.base = readOptionalMember(data, "base", readJsonString, what)
 	elif kind == "facet":
 		decl.subject = readJsonString(data["subject"], what)
+		decl.additionalSubjects = [readJsonString(path, what) for path in readJsonArray(data.get("additionalSubjects", []), what)]
 	elif kind == "relation":
 		decl.participants = [participantFromJson(item, f"{what}.participants") for item in readJsonArray(data["participants"], what)]
 		decl.arrow = readOptionalMember(data, "arrow", arrowFromJson, what)
@@ -753,6 +756,15 @@ def decodeOntology(value: Any) -> Ontology:
 # -----------------------------------------------------------------------------
 
 
+def resolveRoleConditions(ontology: Ontology) -> None:
+	"""Store the type of each `Role:Type` term of a facet's `{when=...}` as a full path, as path annotations are (spec-01).
+	Whether a term names a role is known only once every file is parsed; an alias means one namespace across files."""
+	roles = associationRoles(ontology.decls)
+	ctx = OntologyParseContext(Diagnostics(), ontology.namespace, dict(ontology.uses))
+	for decl in ontology.decls:
+		decl.ann = withRoleTypes(decl, roles, lambda value: resolvePath(value, ctx, None) or value)
+
+
 def parseOntology(sources: list[Source]) -> Ontology:
 	"""Parse `sources` as one ontology with full paths, retaining locations and diagnostics."""
 	diag = Diagnostics()
@@ -762,6 +774,8 @@ def parseOntology(sources: list[Source]) -> Ontology:
 		parseFile(source, ontology, seen, diag)
 	if ontology.namespace is None:
 		diag.error("header", "Missing @ontology directive")
+	else:
+		resolveRoleConditions(ontology)
 	ontology.diagnostics = diag.check()
 	return ontology
 

@@ -48,7 +48,7 @@ def personalAttributes(model: Model, path: str) -> list[str]:
 	"""The attributes of `path`, inherited and of its facets, that carry a `privacy` annotation (spec-01)."""
 	lineage = set(model.lineage(path))
 	decls = [model.get(item) for item in lineage]
-	decls += [decl for decl in model.ontology.decls if decl.kind == "facet" and decl.subject in lineage]
+	decls += [decl for decl in model.ontology.decls if decl.kind == "facet" and any(p in lineage for p in model.subjectsByFacet.get(decl.path, ()))]
 	return sorted({attr.name for decl in decls if decl for attr in decl.attrs if annotation(attr.ann, "privacy") is not None})
 
 

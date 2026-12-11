@@ -111,7 +111,7 @@ DO
 ```onto
 Money = Amount {cur=?}
 Years = Duration {unit=Year}
-PartialDate = Text                              -- ISO 8601 date, year or year and month
+PartialDate = Date {precision=?}
 
 TaxedAmount =
   Net Money
@@ -126,8 +126,8 @@ Invoice
   Amount TaxedAmount
 ```
 
-Workaround, until onto has it: there is no partial date, so alias `Text` once
-and say so in its doc. It is registered in `TODO.md` ("Modeling gaps").
+If the precision is fixed, use `Date {precision=Month}` or
+`Date {precision=Year}`. Keep the value at the precision supplied.
 
 ## 2.5 One encoding per fact
 

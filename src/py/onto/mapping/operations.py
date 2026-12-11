@@ -40,6 +40,19 @@ def contextModel(primary: Ontology, contexts: list[Ontology]) -> Model:
 	return Model(Ontology(namespace=primary.namespace, header=primary.header, decls=list(decls.values())))
 
 
+def scopeContextTargets(scope: MappingScope, model: Model, candidates: bool) -> list[str] | None:
+	"""The context types of the contextual target facets `scope`'s lines write that specialise all the others: the
+	types a scope's `{ctx=...}` translates to (spec-04); None when there are none, or none compatible with all."""
+	expected = set()
+	for line in scope.lines:
+		if line.candidate and not candidates:
+			continue
+		facet = model.facets(scope.target).get(line.facet) if line.facet else model.facetOf(scope.target, line.target or line.verb)
+		if facet and (context := annotation(facet.ann, "ctx")):
+			expected.add(context)
+	return sorted(path for path in expected if all(model.isA(path, other) for other in expected)) or None
+
+
 def selected(model: Model, selections: set[ViewSelection] | None, owner: str, member: str = "") -> bool:
 	if selections is None:
 		return True
@@ -141,6 +154,15 @@ def validateLookup(model: Model, mapping: Mapping, lookup: MappingLookup, select
 			raise ValueError(f"Unknown lookup type '{path}': a lookup joins entity types of the source ontology")
 	if model.lookup(lookup.owner, lookup.name) is not None or model.verbs(lookup.owner, lookup.name) or model.facetOf(lookup.owner, lookup.name):
 		raise ValueError(f"Lookup '{lookup.name}' is already a member of '{lookup.owner}'")
+	if lookup.min is not None:
+		attr = model.lookup(lookup.type, lookup.min)
+		if attr is None or (attr.card or model.defaultCard) in ("*", "+") or model.resolveType(attr.type, attr.ann).builtin != "Integer":
+			raise ValueError(f"Lookup minimum '{lookup.type}.{lookup.min}' is not a single-valued integer")
+		facet = model.facetOf(lookup.type, lookup.min)
+		if facet and annotation(facet.ann, "ctx"):
+			raise ValueError(f"Lookup minimum '{lookup.type}.{lookup.min}' cannot be contextual")
+		if not selected(model, selections, lookup.type, unkeyed(lookup.min)):
+			raise ValueError(f"Lookup minimum '{lookup.type}.{lookup.min}' reads outside the mapping view")
 	for line in lookup.lines:
 		types = []
 		for owner, member in ((lookup.type, line.attr), (lookup.owner, line.source)):
@@ -468,7 +490,7 @@ def resolveMapping(fromOntology: Ontology, toOntology: Ontology, doc: MappingDoc
 			if scope.present:
 				resolver.resolve(scope.present)
 			if scope.ctx:
-				context = resolver.translate(resolver.resolve(scope.ctx))
+				context = resolver.translate(resolver.resolve(scope.ctx), scopeContextTargets(scope, targetModel, mapping.header.get("candidates") is True))
 		except ValueError as error:
 			diag.error("expression", str(error), scope.loc)
 		targets: dict[str, list[MappingLine]] = {}

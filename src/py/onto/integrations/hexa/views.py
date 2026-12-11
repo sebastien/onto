@@ -104,7 +104,10 @@ def segmentNeeds(segment) -> set[tuple[str, str]]:
 	attributes of both types (spec-04 Lookups)."""
 	if segment.kind == "lookup":
 		lookup = segment.lookup
-		return {(lookup.type, "")} | {(lookup.type, unkeyed(line.attr)) for line in lookup.lines} | {(segment.owner, unkeyed(line.source)) for line in lookup.lines}
+		needs = {(lookup.type, "")} | {(lookup.type, unkeyed(line.attr)) for line in lookup.lines} | {(segment.owner, unkeyed(line.source)) for line in lookup.lines}
+		if lookup.min is not None:
+			needs.add((lookup.type, unkeyed(lookup.min)))
+		return needs
 	return {(segment.owner, unkeyed(segment.key))}
 
 

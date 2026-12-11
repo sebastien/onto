@@ -281,7 +281,7 @@ annotations; dates and intervals are tokens.
 | `by` | Agent or process that produced the claim |
 | `of` | Source whose claims a retraction withdraws |
 | `approved` | Who approved a held retraction: a person or process token, or `confirm:<n>` ([spec-04](spec-04-mapping.md#approval)) |
-| `cur`, `unit`, `period`, `scale` | Local measurement qualifiers on the value |
+| `cur`, `unit`, `period`, `scale`, `precision` | Local measurement qualifiers on the value |
 | `conflict` | Flag written by the state form; ignored on input (recomputed) |
 
 Defaults come from `@obs` and the latest `@src`/`@at`/`@ctx` directives.
@@ -295,6 +295,21 @@ Defaults come from `@obs` and the latest `@src`/`@at`/`@ctx` directives.
   instance with a closed interval (e.g. `dr1 {valid=2021-07-01..2026-06-30}`)
   states the state ended. It is not a retraction. A bare update of a named binary relation preserves the
   participants from a still-live earlier claim by the same source.
+
+### Date precision
+
+`Date {precision=?}` accepts `YYYY`, `YYYY-MM` and `YYYY-MM-DD`. Fixed
+`Year`, `Month` and `Day` accept only their corresponding spelling. Keep
+the original calendar precision in text and JSON. A local precision must
+agree with both the declaration and the spelling. A plain date takes a
+full day. The observation timestamp `at` still requires a full date or time.
+
+Reduced dates in `valid` span the inclusive calendar days of the year or
+month. As bounds, use the first day on the left and the last on the right.
+Two dates compare equal only at equal precision. Unequal overlapping
+dates have indeterminate order. For example, February 2024 overlaps
+29 February 2024 and precedes March 2024. A date range rejects a definitely
+reversed pair of bounds.
 
 ## Contexts
 
@@ -350,6 +365,9 @@ are in different slots: they never supersede or conflict with each other.
   decision, possibly expressed as a new claim by a curating source.
 - Claims with different `valid` intervals do not conflict unless the intervals
   overlap.
+- Compatible date refinements across sources retain both observations
+  without a conflict. Disjoint dates still conflict on overlapping validity.
+  Precision never overrides the source and time rules for supersession.
 
 ## Retraction
 

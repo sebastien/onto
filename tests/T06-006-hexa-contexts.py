@@ -31,6 +31,8 @@ Review of Person {ctx=Scenario}
 TARGET = loadOntology([Source("t.onto", """@ontology ContextTarget
 Scenario
   Code Text
+ArchivedScenario
+  Code Text
 Human
   Name Text
 Assessment of Human {ctx=Scenario}
@@ -116,6 +118,16 @@ def test_scope_context_replaces_inherited_context_without_changing_global_claims
 	(log, _), _ = read(ops, program, state())
 	assert slots(log, "Assessment.Label") == [("Scenario_ContextSource_2FScenario_2Fb", "Alpha"), ("Scenario_ContextSource_2FScenario_2Fb", "Beta")]
 	assert slots(log, "Name") == [(None, "Person")]
+
+
+def test_scope_uses_the_context_type_of_the_target_facet_to_choose_a_correspondence():
+	ops, program = compileMapping(
+		'  Assessment.Label <- "Included"\nScenario -> ArchivedScenario\n  Code <- Code\n',
+		scope="Person -> Human {ctx=Context, when=Context}",
+	)
+	(log, report), _ = read(ops, program, state())
+	assert slots(log, "Assessment.Label") == [("Scenario_ContextSource_2FScenario_2Fb", "Included")]
+	assert report.gaps == []
 
 
 def test_explicit_context_can_supply_a_literal_contextual_value():

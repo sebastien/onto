@@ -6,7 +6,7 @@
 //
 // -----------------------------------------------------------------------------
 
-export const QUALIFIERS = ["cur", "unit", "period", "scale"];
+export const QUALIFIERS = ["cur", "unit", "period", "scale", "precision"];
 const RE_ELEMENT_KEY = /\[[^\]]*\]/g;
 
 // -----------------------------------------------------------------------------
@@ -38,6 +38,13 @@ export class Model {
 		this.types = index.types;
 		this.relations = index.relations;
 		this.facetsBySubject = index.facets;
+		this.subjectsByFacet = new Map();
+		for (const [subject, facets] of Object.entries(index.facets ?? {})) {
+			for (const facet of facets) {
+				if (!this.subjectsByFacet.has(facet.path)) this.subjectsByFacet.set(facet.path, new Set());
+				this.subjectsByFacet.get(facet.path).add(subject);
+			}
+		}
 		this.structs = index.structs ?? {};
 		this.lineages = new Map();
 		this.relationList = Object.entries(this.relations).map(([path, relation]) => ({ path, kind: "relation", ...relation }));
@@ -70,6 +77,8 @@ export class Model {
 
 	/** Whether `path` is `ancestor` or inherits from it. */
 	isA(path, ancestor) {
+		const subjects = this.subjectsByFacet.get(ancestor);
+		if (subjects) return path === ancestor || this.lineage(path).some(base => subjects.has(base));
 		return this.lineage(path).includes(ancestor);
 	}
 
@@ -130,10 +139,10 @@ export class Model {
 
 	/** Binary relations usable from `path` with `verb`, as `[relation, inverse]` pairs. */
 	verbs(path, verb) {
-		const lineage = this.lineage(path), found = [];
+		const found = [];
 		for (const decl of this.relationList) {
-			if (decl.verb === verb && lineage.includes(decl.participants[0].type)) found.push([decl, false]);
-			else if (decl.inverse === verb && lineage.includes(decl.participants[1].type)) found.push([decl, true]);
+			if (decl.verb === verb && this.isA(path, decl.participants[0].type)) found.push([decl, false]);
+			else if (decl.inverse === verb && this.isA(path, decl.participants[1].type)) found.push([decl, true]);
 		}
 		return found;
 	}
