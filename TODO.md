@@ -67,7 +67,8 @@ identities (spec-05) and operations (spec-10).
 10. **Operations** (spec-10): the widened reversal, operations in the
     catalogue, writing system-held slots from sessions, and writing in
     JavaScript, with the amendments to spec-04, spec-06 and spec-09
-    (`domain/decision:Operations+030`).
+    (`domain/decision:Operations+030`). Proposed first slice: operations run
+    from source changes, before reversal (`domain/decision:SourceOperations+047`).
 11. **Extraction from OpenAPI** (spec-04 "Inventories"): a source ontology,
     inventories and the `.ids` sidecar from an OpenAPI description; wanted
     once a second OpenAPI source appears
