@@ -20,11 +20,11 @@ from ..binding import Binding, bindingCoverage, bindingToJson, printBinding
 from ..coverage import CoverageReport, observationsCoverage
 from ..formats import Formats, printFormats
 from ..functions import FunctionEvaluator, FunctionLibrary, functionsToJson, printFunctions
-from ..inventory import Inventory, defaultBinding, inventoryFromDocuments, printInventory
+from ..inventory import Inventory, defaultBinding, draftFromOpenApi, inventoryFromDocuments, inventoryFromOpenApi, printDraftNotes, printInventory
 from ..meta import META_DOMAIN, metaDeclarations, metaObservations
 from ..mapping import Mapping, mappingCoverage, mappingReverse, mappingToJson, printMapping
 from ..observations import Observations, mergeObservationLogs, observationsFromJson, observationsToJson, printObservationsCompact, printObservationsLog, printObservationsState, reconcileObservations
-from ..ontology import Ontology, loadOntology, normaliseOntology, ontologyDiff, ontologyFromJson, ontologyToJson, printOntology, printOntologyDiff
+from ..ontology import Ontology, loadOntology, normaliseOntology, ontologyDiff, ontologyFromJson, ontologyToJson, printIds, printOntology, printOntologyDiff
 from ..referential import Referential, printReferential, referentialToJson
 from ..store import Store, StoreOperator, printStore, storeToJson
 from ..text import Diagnostic, FormatError, Loc, Source, annotation, layoutText
@@ -539,7 +539,15 @@ class Commands:
 		return Result(text=printObservationsLog(ontology, log), data=observationsToJson(log), checked=1)
 
 	def cmdInventory(self) -> Result:
-		"""Inventory, or default binding, of sample documents."""
+		"""Inventory, or default binding, of sample documents; or the inventory or one draft of an OpenAPI response."""
+		drafts = [name for name in (self.args.binding, self.args.ontology, self.args.ids) if name]
+		if self.args.openapi:
+			if self.args.csv or len(self.args.documents) != 1:
+				raise UsageError("--openapi reads one JSON document", "inventory")
+			if len(drafts) > 1:
+				raise UsageError("use only one of --binding, --ontology and --ids", "inventory")
+		elif self.args.ontology or self.args.ids or self.args.status:
+			raise UsageError("--ontology, --ids and --status need --openapi", "inventory")
 		documents = []
 		for path in self.args.documents:
 			try:
@@ -549,12 +557,27 @@ class Commands:
 				self.ws.error("cli.read", f"cannot read document: {error}", self.ws.indexer.display(path))
 		if len(documents) != len(self.args.documents):
 			return Result(checked=len(self.args.documents))
+		if self.args.openapi:
+			return self.openApiResult(documents[0], drafts[0] if drafts else None)
 		inventory = inventoryFromDocuments(documents, self.args.csv)
 		if self.args.binding:
 			text = printBinding(defaultBinding(inventory, self.args.binding, self.args.csv))
 		else:
 			text = printInventory(inventory)
 		return Result(text=text, checked=len(documents))
+
+	def openApiResult(self, document: Any, namespace: str | None) -> Result:
+		"""The inventory of an OpenAPI response or, with `namespace`, the draft asked for; notes are comments, or the hint."""
+		selector, status = self.args.openapi, self.args.status or "200"
+		if not namespace:
+			inventory = inventoryFromOpenApi(document, selector, status)
+			return Result(text=printInventory(inventory), hint=None if inventory.fields else f"{selector}: no fields, the schema is not an object or a list", checked=1)
+		draft = draftFromOpenApi(document, selector, namespace, status)
+		if self.args.ids:
+			# NOTE: The sidecar has no comments.
+			return Result(text=printIds(draft.ontology.ids or {}), hint="; ".join(draft.notes) or None, checked=1)
+		text = printOntology(draft.ontology) if self.args.ontology else printBinding(draft.binding)
+		return Result(text=printDraftNotes(draft) + text, checked=1)
 
 	# -- Functions -------------------------------------------------------------
 

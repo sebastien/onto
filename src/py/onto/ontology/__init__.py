@@ -63,6 +63,7 @@ from .formatter import (
 	Namer,
 	Printer,
 	printOntology,
+	printIds,
 )
 from .operations import (
 	Operator,
@@ -137,6 +138,7 @@ __all__ = [
 	"Printer",
 	# Functional API.
 	"printOntology",
+	"printIds",
 	"viewRelations",
 	"placesOf",
 	"validateOntology",

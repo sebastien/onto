@@ -121,19 +121,20 @@ def inventoryFromDocuments(documents: list[Any], csv: bool = False) -> Inventory
 	return Inventory([InventoryField(path, min(kinds, key=FIELD_TYPES.index)) for path, kinds in sorted(found.items())])
 
 
-def defaultBinding(inventory: Inventory, namespace: str, csv: bool = False) -> Binding:
+def defaultBinding(inventory: Inventory, namespace: str, csv: bool = False, *, root: bool = False) -> Binding:
 	"""One scope line per list of objects, one body line per scalar field below it (spec-04).
 
 	Attributes are the field names in PascalCase, types the singular list names (`Row`
 	for CSV rows). The `id` is `id`, `key` or a field ending in `Id`, else the first scalar
 	field; scopes without a scalar key candidate are omitted. People edit the exceptions.
+	With `root`, a document that is one object is a record too, in a `$` scope.
 	"""
 	types = inventory.types()
 	scopes: list[BindingScope] = []
 	used: set[str] = set()
-	for path, kind in types.items():
-		steps = fieldSteps(path)
-		if kind != "object" or steps[-1] != EACH:
+	paths = [(fieldSteps(path), kind) for path, kind in types.items()]
+	for steps, kind in ([([], "object")] if root else []) + paths:
+		if kind != "object" or steps and steps[-1] != EACH:
 			continue
 		names = [step for step in steps if isinstance(step, str)]
 		typeName = "Row" if not names else pascalCase(singular(names[-1]))
@@ -141,9 +142,9 @@ def defaultBinding(inventory: Inventory, namespace: str, csv: bool = False) -> B
 		while name in used:
 			name, index = f"{typeName}{index}", index + 1
 		fields: list[Steps] = []
-		for other, otherKind in types.items():
-			rest = fieldSteps(other)[len(steps):]
-			if fieldSteps(other)[:len(steps)] != steps or not rest or otherKind in CONTAINER_TYPES:
+		for other, otherKind in paths:
+			rest = other[len(steps):]
+			if other[:len(steps)] != steps or not rest or otherKind in CONTAINER_TYPES:
 				continue
 			if EACH in rest[:-1] or rest[0] == EACH:
 				continue
@@ -167,7 +168,7 @@ def defaultBinding(inventory: Inventory, namespace: str, csv: bool = False) -> B
 		plain = [rest for rest in scalar if len(rest) == 1]
 		key = next((rest for name in ID_NAMES for rest in plain if rest[0].lower() == name), None)
 		key = key or next((rest for rest in plain if rest[0].endswith(("Id", "_id", "ID"))), None) or (plain or scalar)[0]
-		scopes.append(BindingScope(type=f"{namespace}/{name}", path={"path": steps}, id={"path": key}, lines=lines))
+		scopes.append(BindingScope(type=f"{namespace}/{name}", path={"path": steps or [ROOT]}, id={"path": key}, lines=lines))
 	return Binding(ontology=namespace, header={"format": "csv"} if csv else {}, scopes=scopes)
 
 

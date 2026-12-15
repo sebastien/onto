@@ -226,16 +226,23 @@ COMMANDS = (
 			"onto run exchange-finance.map exchange.obs --impl markets_impl"),
 	),
 	Command(
-		"inventory", "Mappings", "DOCUMENT... [--csv] [--binding NAMESPACE]",
-		"Derive an inventory or a default binding from documents",
+		"inventory", "Mappings", "DOCUMENT... [--csv] [--openapi SELECTOR [--status CODE]] [--binding NAMESPACE | --ontology NAMESPACE | --ids NAMESPACE]",
+		"Derive an inventory or drafts from documents or an OpenAPI description",
 		"Print the inventory of sample documents: their field paths and JSON types, sorted by path. With --binding, "
-		"print the default binding of the inventory instead: one scope per list of objects, one line per field.",
+		"print the default binding of the inventory instead: one scope per list of objects, one line per field. "
+		"With --openapi, read one OpenAPI 3 JSON description instead of samples and print the inventory of a response, or one "
+		"draft of its source: the ontology, its identity sidecar or the binding. Records left out are noted in '//' comments.",
 		(Argument("documents", "+"),),
 		(
 			Option(("--csv",), "Read documents as CSV with a header row"),
+			Option(("--openapi",), "Read a component or 'METHOD /path' from one OpenAPI 3 JSON file", "SELECTOR"),
+			Option(("--status",), "Select a response code (default: 200)", "CODE"),
+			Option(("--ontology",), "Print a draft source ontology from OpenAPI", "NAMESPACE"),
+			Option(("--ids",), "Print the draft ontology's identity sidecar", "NAMESPACE"),
 			Option(("--binding",), "Print the default binding for ontology NAMESPACE", "NAMESPACE"),
 		),
-		("onto inventory feed.json > exchange.inv", "onto inventory --binding Exchange feed.json"),
+		("onto inventory feed.json > exchange.inv", "onto inventory --binding Exchange feed.json",
+			"onto inventory --openapi 'GET /contacts/{id}' --ontology Crm api.json"),
 	),
 	Command(
 		"fn", "Functions", "test|ls [FILE.fn...] [--impl MODULE]",

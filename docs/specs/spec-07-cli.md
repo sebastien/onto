@@ -407,12 +407,22 @@ prints the observations log it produces (`--json`: its JSON form).
 - Running needs the `hexa` package (a sibling checkout is found by `bin/onto`);
   without it the command is a usage error.
 
-#### `onto inventory DOCUMENT... [--csv] [--binding NAMESPACE]`
+#### `onto inventory DOCUMENT... [--csv] [--openapi SELECTOR [--status CODE]] [--binding NAMESPACE | --ontology NAMESPACE | --ids NAMESPACE]`
 
 Print the inventory of sample documents (JSON, or CSV with a header row with
 `--csv`), sorted by path. With `--binding NAMESPACE`, print the default binding
 instead (spec-04, [Default bindings](spec-04-mapping.md#default-bindings)).
 Needs no workspace.
+
+With `--openapi SELECTOR`, read one OpenAPI 3 JSON document. Select a
+component name or a quoted method and path. `--status CODE` selects a
+response other than 200. Print the inventory by default, or one draft with
+`--binding NAMESPACE`, `--ontology NAMESPACE` or `--ids NAMESPACE`.
+Output goes to stdout for staging and review. What a draft leaves out heads
+the ontology or binding as `//` comments, and is the hint with `--ids` or an
+empty inventory. Fields a draft cannot declare are errors. Options that do
+not combine are usage errors. See
+[OpenAPI extraction](spec-04-mapping.md#openapi-extraction).
 
 ### Functions
 

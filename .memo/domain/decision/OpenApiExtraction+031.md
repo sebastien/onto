@@ -4,12 +4,12 @@ created: 2026-11-27T04:07:57.038951+00:00
 updated: 2026-11-27T04:07:57.865202+00:00
 code: DEC0031
 title: Extraction from OpenAPI descriptions
-status: proposed
+status: accepted
 date: 2026-11-27
 ---
 # Extraction from OpenAPI descriptions
 
-**Status**: proposed (not decided). **Date**: 2026-11-27.
+**Status**: accepted 2026-12-16. **Proposed**: 2026-11-27.
 
 **Context**: spec-04 expects extraction to derive a source ontology, an
 inventory and a default binding from the best evidence available, an OpenAPI
@@ -21,17 +21,16 @@ identifier (the Java class), so `onto diff` reports a change from a
 class-derived name to a shorter name as a rename, not a removal and an
 addition. Another job derives each binding's inventory.
 
-**Proposal**: extraction in onto from an OpenAPI or JSON Schema description: a
+**Decision**: extract from OpenAPI descriptions in Onto, producing a
 source ontology, an inventory per response schema, and the `.ids` sidecar from
-the schema's identifiers. Not designed yet.
+the schema's identifiers.
 
 **Alternatives**: extraction in host jobs, as now.
 
-**Open questions**: the integration project deferred this (2026-11-18) until a second
-OpenAPI source appears: with one source, generic rules would be that API's
-rules relabelled. Which naming and identifier rules generalise; how a curated
-ontology and a regenerated projection coexist (the integration project stages the
-projection and applies its diff by review, so that hand annotations survive).
+**Boundary**: use explicit schema IDs or component keys and allow host
+overrides. Stage drafts for review. The host owns naming conventions,
+wire exceptions and any merge with curated declarations. A second
+independent API is no longer a prerequisite.
 
 Related: [domain/component:Cli] [domain/component:Declarations]
 

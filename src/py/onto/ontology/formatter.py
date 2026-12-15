@@ -496,4 +496,9 @@ def printOntology(ontology: Ontology) -> str:
 	return "\n\n".join(texts) + "\n"
 
 
+def printIds(ids: dict[str, str]) -> str:
+	"""The identity sidecar: one `path<TAB>identifier` line per element, sorted by path (spec-01)."""
+	return "".join(f"{path}\t{identifier}\n" for path, identifier in sorted(ids.items()))
+
+
 # EOF

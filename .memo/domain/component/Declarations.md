@@ -21,7 +21,9 @@ coverage, inventories, default bindings, formats files and reversal.
   `BindingOperator` (source ontology, libraries), `MappingOperator` (both
   ontologies, libraries, loaded referentials), `ReferentialOperator`. Static
   operations: `bindingCoverage`, `mappingCoverage`, `printCoverageTable`,
-  `inventoryFromDocuments`, `defaultBinding`, `formatsUpdate` and
+  `inventoryFromDocuments`, `inventoryFromOpenApi`, `draftFromOpenApi`
+  (`inventory/openapi.py`: an `OpenApiWalker` shared by the inventory and the
+  draft, [domain/decision:OpenApiExtraction+031]), `defaultBinding`, `formatsUpdate` and
   `mappingReverse`, which returns the reverse mapping and its lossy lines.
 - *Checks*: targets and paths through inheritance, facets, structures,
   references, roles and verbs; function and map signatures; qualifiers;

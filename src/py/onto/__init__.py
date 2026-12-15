@@ -16,6 +16,7 @@ from .ontology import (
 	printOntologyDiff,
 	parseOntology,
 	printOntology,
+	printIds,
 	validateOntology,
 )
 from .observations import (
@@ -89,7 +90,19 @@ from .mapping import (
 	mappingCoverage,
 	mappingReverse,
 )
-from .inventory import Inventory, InventoryField, defaultBinding, documentFields, inventoryFromDocuments, parseInventory, printInventory
+from .inventory import (
+	Inventory,
+	InventoryField,
+	OpenApiDraft,
+	defaultBinding,
+	documentFields,
+	draftFromOpenApi,
+	inventoryFromDocuments,
+	inventoryFromOpenApi,
+	parseInventory,
+	printDraftNotes,
+	printInventory,
+)
 from .formats import FormatChange, Formats, FormatsEntry, formatsUpdate, parseFormats, printFormats
 from .referential import (
 	Operator as ReferentialOperator,
@@ -187,6 +200,7 @@ __all__ = [
 	"parseReferential",
 	"parseObservations",
 	"printOntology",
+	"printIds",
 	"printExpression",
 	"printFunctions",
 	"printBinding",
@@ -211,6 +225,10 @@ __all__ = [
 	"documentFields",
 	"formatsUpdate",
 	"inventoryFromDocuments",
+	"OpenApiDraft",
+	"draftFromOpenApi",
+	"inventoryFromOpenApi",
+	"printDraftNotes",
 	"mappingCoverage",
 	"mappingReverse",
 	"parseFormats",

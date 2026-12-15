@@ -1297,6 +1297,46 @@ or, failing those, sample documents (and then says so in its provenance, since
 fields absent from the samples are invisible). Fields observed in documents but
 missing from the inventory are reported when a binding runs.
 
+### OpenAPI extraction
+
+`inventoryFromOpenApi(document, selector, status="200")` reads a JSON
+OpenAPI 3 description. A selector is a component schema key or an HTTP
+method and path template such as `GET /contacts/{id}`. For an operation
+select the named response, preferring `application/json`, then a unique
+JSON subtype, then the only media type. Missing or ambiguous descriptions
+are errors. Resolve only local JSON Pointer references, including response
+references. Never fetch external documents.
+
+Walk properties, array items, `allOf`, `oneOf` and `anyOf`. Inventory
+object fields, scalar leaves and wildcard items in sorted binding path
+order. Union alternatives and break recursive references on each branch.
+A variable-key map stays an object. Null alone contributes no type. For
+mixed types use the same priority as sample inventories. Ignore write-only
+fields in a response. An optional host `adapt(schema)` returns the wire
+schema where the description differs from the API.
+
+`draftFromOpenApi(document, selector, namespace, ...)` returns the inventory,
+a draft source ontology carrying its identity sidecar, the default binding
+and notes. Use the
+default binding rules below, also considering a single root record.
+Name record types from their component or the default scope name. Flatten
+scalar paths inside each record. Keep list cardinality, integers, booleans,
+dates and date-times. Repeated uses of one record schema share a declaration.
+Leave records without an addressable key candidate for review: omit them
+and say so in a note, as when the schema holds no record at all. Notes head
+the printed ontology or binding as `//` comments. An object field with no
+fields of its own (a variable-key map, a schema without properties, a
+recursive reference) has no declaration: the draft fails and names each such
+field and its reason, for the host to `adapt`. A malformed description is an
+error, never a partial result.
+
+Identity comes from the schema's `$id`, then its component key, then a
+path relative to the enclosing identity for inline schemas. Field IDs
+derive from the original property path. The host can override names and
+identifiers by component key. Names must be valid and identifiers unique.
+Extraction produces review artifacts only. Curated annotations, merging
+descriptions and accepting a baseline remain host concerns.
+
 ### Default bindings
 
 Since extraction already derives the source ontology from the same evidence, it

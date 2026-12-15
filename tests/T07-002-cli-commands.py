@@ -428,4 +428,39 @@ def test_run_needs_a_binding_or_mapping(workspace):
 	assert status == 1 and "expected binding or mapping" in err
 
 
+def test_inventory_from_openapi_stages_one_artifact_without_writing(workspace):
+	doc = {"openapi": "3.1.0", "components": {"schemas": {"Customer": {"properties": {"id": {"type": "integer"}}}}}}
+	(workspace / "api.json").write_text(json.dumps(doc))
+	before = set(workspace.iterdir())
+	for args, expected in [([], "id\tnumber"), (["--binding", "CRM"], "Customer <- $"), (["--ontology", "CRM"], "Id Integer"),
+		(["--ids", "CRM"], "CRM/Customer\tCustomer")]:
+		status, out, err = onto("inventory", "--openapi", "Customer", *args, "api.json")
+		assert status == 0 and expected in out, err
+	assert set(workspace.iterdir()) == before
+	assert onto("inventory", "--openapi", "Unknown", "api.json")[0] != 0
+
+
+def test_inventory_from_openapi_notes_what_it_leaves_out(workspace):
+	doc = {"openapi": "3.1.0", "components": {"schemas": {"Name": {"type": "string"}, "Bag": {"properties": {"id": {"type": "integer"}, "labels": {"additionalProperties": True}}}}}}
+	(workspace / "api.json").write_text(json.dumps(doc))
+	note = "Name: no record, the schema is not an object or a list of objects"
+	for option in ("--ontology", "--binding"):
+		status, out, _ = onto("inventory", "--openapi", "Name", option, "CRM", "api.json")
+		assert status == 0 and out.startswith(f"// {note}\n@")
+	status, out, err = onto("inventory", "--openapi", "Name", "--ids", "CRM", "api.json")
+	assert status == 0 and not out and note in err
+	status, out, err = onto("inventory", "--openapi", "Name", "api.json")
+	assert status == 0 and not out and "Name: no fields" in err
+	status, out, err = onto("inventory", "--openapi", "Bag", "--ontology", "CRM", "api.json")
+	assert status == 1 and not out and "unsupported field labels (variable-key map)" in err
+
+
+@pytest.mark.parametrize("args", [("--status", "200"), ("--ontology", "CRM"), ("--ids", "CRM"), ("--openapi", "A", "--csv"),
+	("--openapi", "A", "--ontology", "CRM", "--ids", "CRM"), ("--openapi", "A", "api.json")])
+def test_inventory_rejects_openapi_options_that_do_not_combine(workspace, args):
+	(workspace / "api.json").write_text("{}")
+	status, out, err = onto("inventory", *args, "api.json")
+	assert status == 2 and not out and ("--openapi" in err or "only one of" in err)
+
+
 # EOF

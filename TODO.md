@@ -63,15 +63,11 @@ JavaScript. Overlays (spec-03) and operations (spec-10) remain open.
    reversal, derive target writability and route system-held session changes
    through source operations. Refresh session outputs after writes
    (`domain/decision:Operations+030`, `domain/decision:SourceOperations+047`).
-10. **Extraction from OpenAPI** (spec-04 "Inventories"): a source ontology,
-    inventories and the `.ids` sidecar from an OpenAPI description; wanted
-    once a second OpenAPI source appears
-    (`domain/decision:OpenApiExtraction+031`).
-11. **Histories** (spec-09 History): newest-first log reads with `was`
+10. **Histories** (spec-09 History): newest-first log reads with `was`
     (spec-08), the `history` role in spec-06's catalogue, and `history` in
     sessions, in Python and JavaScript; after the AdviceOS read path's first
     milestone (`domain/decision:FactHistory+036`).
-12. **List view filters and keys** (spec-09 "List views"), proposed for
+11. **List view filters and keys** (spec-09 "List views"), proposed for
     adviceos-crm's lists: list reads that provide keys
     (`domain/decision:ListReadKeys+042`), and combining repeated explicit predicates
     on the same parameter (`domain/decision:ConditionalLineFilters+043`).
