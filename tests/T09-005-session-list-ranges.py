@@ -110,6 +110,16 @@ def testConditionalBoundsRequireTheMatchingRowType():
 		plan(contracts(mapping=mapping), start)
 
 
+def testRepeatedBoundsKeepTheNarrowerSourceValue():
+	operator = contracts()
+	for values in (["9", "10"], ["10", "9"]):
+		filters = [{"field": "Contract.Count", "gt": value} for value in values]
+		filters += [{"field": "Contract.CapturedAt", "lt": value} for value in ("2026-12-01T00:00Z", "2026-12-01T01:00+13:00")]
+		params = operator.compileQuery("Contracts", {"filter": {"and": filters}})["parameters"]
+		assert params["countAbove"] == "10"
+		assert params["capturedBefore"] == "2026-12-01T01:00+13:00"
+
+
 def testTwoDateBoundsFillTheSameRequestMember() -> None:
 	result = plan(contracts(), {"field": "Contract.Due", "gte": "2026-12-01"}, {"field": "Contract.Due", "lte": "2026-12-31"},
 		{"field": "Contract.CapturedAt", "lt": "2026-12-20T10:30:00+13:00"})
@@ -212,8 +222,8 @@ def testADayFilterIsARangeOnADateTime(parameter) -> None:
 
 
 def testABoundCannotOverwriteAnotherBound() -> None:
-	with pytest.raises(ValueError, match="Session.Unfilterable"):
-		plan(contracts(), {"field": "Contract.Due", "gte": "2026-12-02"}, {"field": "Contract.Due", "gte": "2026-12-01"})
+	result = plan(contracts(), {"field": "Contract.Due", "gte": "2026-12-02"}, {"field": "Contract.Due", "gte": "2026-12-01"})
+	assert result["steps"][0]["body"]["due"]["from"] == "2026-12-02"
 
 
 # EOF

@@ -4,12 +4,12 @@ created: 2026-12-02T18:12:06.567091+00:00
 updated: 2026-12-02T18:40:00.965034+00:00
 code: DEC0043
 title: "A predicate takes a conditional line's tests as list filters"
-status: proposed
-date: "2026-12-03"
+status: accepted
+date: "2026-12-16"
 ---
 # A predicate takes a conditional line's tests as list filters
 
-**Status**: proposed (not decided). **Date**: 2026-12-03.
+**Status**: accepted on 2026-12-16. **Proposed**: 2026-12-03.
 
 **Context**: [domain/decision:PredicateReversal+039] (accepted) filters a
 field through a value map's source values: one line reading an attribute
@@ -36,7 +36,7 @@ other conditional line still leaves its field unfilterable
   filter and a query's own predicate on one attribute, such as a floating
   rate with a fixed-rate end, would send only the later.
 
-**Decision** (proposed):
+**Decision**:
 - **Tests of other attributes.** A predicate through a line with `when` holds
   for the rows the condition passes whose value satisfies it. A condition
   testing other attributes of the row for listed values (`Structure:Fixed`,

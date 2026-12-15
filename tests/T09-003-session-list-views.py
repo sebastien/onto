@@ -288,6 +288,21 @@ def testTheBundleCarriesTheListReadAndTheViewsQueryTable() -> None:
 	assert "list" not in bundle["views"]["ClientPage"]
 
 
+def testOrderedSortParametersRequireOptIn():
+	base, _, _ = lister()
+	items = [{"field": SURNAME, "direction": "desc"}, {"source": "Id"}]
+	with pytest.raises(ValueError, match="Session.Unsortable"):
+		base.compileQuery("ClientList", {"sort": [items[0], items[0]]})
+	sort = ListSort({"FamilyName": "familyName", "Id": "rowId"}, default="Id", sourceFields=("Id",), multiple=True)
+	read = ListRead(SEARCH.rows, SEARCH.bindings, SEARCH.request, {**SEARCH.parameters, "sort": sort}, SEARCH.total)
+	operator = SessionViewOperator(base.mapper, base.mapping, {k: v for k, v in base.reads.items() if k != "search"},
+		base.access, BUNDLE, SCOPE, operations=base.operations, lists={"search": read})
+	for order, names, directions in [(items, ["familyName", "rowId"], ["desc", "asc"]), ([], ["rowId"], ["asc"])]:
+		params = operator.compileQuery("ClientList", {"sort": order})["parameters"]
+		assert (params["sort"], params["order"]) == (names, directions)
+	assert sessionBundle(operator)["reads"]["search"]["list"]["parameters"]["sort"]["multiple"]
+
+
 def testSourceSortOverridesDescendingDefaultWithoutSelectingTheAttribute() -> None:
 	sort = ListSort({"FamilyName": "familyName", "Id": "rowId"}, default="Id", defaultDirection="desc", sourceFields=("Id",))
 	read = ListRead(SEARCH.rows, SEARCH.bindings, SEARCH.request, {**SEARCH.parameters, "sort": sort}, SEARCH.total)

@@ -36,6 +36,8 @@ STAMPS = ("seq", "recorded", "principal", "requestId", "bundle", "retract", "ori
 # The author of the link a merge writes between two anchors; only the store writes as it (spec-08).
 MERGE_AUTHOR = "store:merge"
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS tombstones (scope TEXT NOT NULL, partition TEXT NOT NULL, generation INTEGER NOT NULL,
+	recorded TEXT NOT NULL, principal TEXT NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(scope,partition));
 CREATE TABLE IF NOT EXISTS partitions (scope TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, anchor TEXT NOT NULL,
 	generation INTEGER NOT NULL, head INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY (scope, id));
 CREATE TABLE IF NOT EXISTS entries (scope TEXT NOT NULL, partition TEXT NOT NULL, generation INTEGER NOT NULL, seq INTEGER NOT NULL,
@@ -93,6 +95,14 @@ def invalid(check: str, message: str, n: int | None = None) -> StoreError:
 def timeText(moment: datetime) -> str:
 	"""An ISO 8601 UTC time with milliseconds, as spec-02 times are written."""
 	return moment.astimezone(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def checkGeneration(expected: int, given: object) -> None:
+	"""An unversioned write or cursor belongs to generation one."""
+	if type(given) is not int or given < 1 or given > expected:
+		raise invalid("generation", "Expected the current generation")
+	if given < expected:
+		raise StoreError(410, "purged", "This generation was purged")
 
 
 def canonical(value: Any) -> str:
@@ -212,6 +222,12 @@ class ObservationStore:
 			raise StoreError(404, "not_found", f"Partition '{id}' was never appended to")
 		if row is not None:
 			item.generation, item.head, item.state = row
+			if item.state == "purged":
+				if not create:
+					raise StoreError(410, "purged", "This generation was purged", generation=item.generation)
+				item.generation += 1
+				item.state = "active"
+				return item
 			item.exists = True
 		for handle, type, population in self.db.execute("SELECT handle, type, population FROM instances WHERE scope = ? AND partition = ? AND generation = ?",
 			(scope, id, item.generation)):
@@ -368,6 +384,26 @@ class ObservationStore:
 			if not whole and not holds(self.bundle, origin, type, statement):
 				raise invalid("slot.not-held", f"The store does not hold this slot of '{handle}': its system of record does", n)
 
+	def purge(self, request: Any, partitionId: str, body: Json) -> Json:
+		"""Destroy the named generation and publish its tombstone atomically."""
+		scope, principal = self.authorize(request, partitionId, "purge")
+		if not isinstance(body, dict) or not isinstance(body.get("reason"), str) or not body["reason"].strip():
+			raise invalid("reason", "A purge requires a reason")
+		if len(canonical(body).encode()) > self.limits["requestBytes"]:
+			raise StoreError(413, "too_large", "The request is larger than the store accepts")
+		key = (scope, partitionId)
+		with self.db:
+			self.db.execute("BEGIN IMMEDIATE")
+			part = self.partition(*key)
+			checkGeneration(part.generation, body.get("generation"))
+			recorded = timeText(self.clock())
+			for table in ("entries", "instances", "versions", "merges", "retries", "reads", "indexed"):
+				self.db.execute(f"DELETE FROM {table} WHERE scope=? AND partition=?", key)
+			self.db.execute("INSERT OR REPLACE INTO tombstones VALUES (?,?,?,?,?,?)", (*key, part.generation, recorded, principal, body["reason"]))
+			self.db.execute("UPDATE partitions SET state='purged',head=0 WHERE scope=? AND id=?", key)
+			self.changed(*key, purged=part.generation)
+		return {"partition": partitionId, "generation": part.generation, "purged": True, "recorded": recorded}
+
 	def merge(self, request: Any, partitionId: str, body: Json) -> Json:
 		"""Atomically import a host-confirmed merge and retain its receipt."""
 		scope, principal = self.authorize(request, partitionId, "merge")
@@ -383,12 +419,16 @@ class ObservationStore:
 		key = (scope, partitionId, body["requestId"])
 		with self.db:
 			self.db.execute("BEGIN IMMEDIATE")
+			keep = self.partition(scope, partitionId)
+			checkGeneration(keep.generation, body.get("generation", 1))
 			row = self.db.execute("SELECT principal, answer FROM merges WHERE scope=? AND partition=? AND request=?", key).fetchone()
 			if row and row[0] == principal and json.loads(row[1])["absorbed"] == old:
+				checkGeneration(self.partition(scope, old).generation, body.get("absorbedGeneration", 1))
 				return json.loads(row[1])
 			if row or self.db.execute("SELECT 1 FROM retries WHERE scope=? AND partition=? AND request=?", key).fetchone():
 				raise StoreError(409, "request_reused", "This request ID was used for another operation")
-			keep, source = self.partition(scope, partitionId), self.partition(scope, old)
+			source = self.partition(scope, old)
+			checkGeneration(source.generation, body.get("absorbedGeneration", 1))
 			for part in (keep, source):
 				if part.state != "active":
 					raise StoreError(409, "lifecycle", f"Partition '{part.id}' is {part.state}")
@@ -435,7 +475,14 @@ class ObservationStore:
 			raise invalid("requestId", "A batch needs a request ID")
 		if len(canonical(body).encode()) > self.limits["requestBytes"]:
 			raise StoreError(413, "too_large", "The request is larger than the store accepts")
+		# Serialize generation and retry checks with purge, including the first append after a tombstone.
+		with self.db:
+			self.db.execute("BEGIN IMMEDIATE")
+			return self.appendBatch(scope, principal, partitionId, body)
+
+	def appendBatch(self, scope: str, principal: str, partitionId: str, body: Json) -> Json:
 		partition = self.partition(scope, partitionId, create=True)
+		checkGeneration(partition.generation, body.get("generation", 1))
 		payload = {"observations": body.get("observations"), "expect": body.get("expect", []), "links": body.get("links", [])}
 		digest = hashlib.sha256(canonical(payload).encode()).hexdigest()
 		now = self.clock()
@@ -488,8 +535,7 @@ class ObservationStore:
 			return None
 		kept = timedelta(days=int(self.limits["retries"].removeprefix("P").removesuffix("D")))
 		if now - datetime.fromisoformat(row[2].replace("Z", "+00:00")) > kept:
-			with self.db:
-				self.db.execute("DELETE FROM retries WHERE scope = ? AND partition = ? AND request = ?", (partition.scope, partition.id, requestId))
+			self.db.execute("DELETE FROM retries WHERE scope = ? AND partition = ? AND request = ?", (partition.scope, partition.id, requestId))
 			return None
 		return row[0], row[1]
 
@@ -517,6 +563,7 @@ class ObservationStore:
 		moved: dict[str, int] = {}
 		with self.db:
 			if not partition.exists:
+				self.db.execute("DELETE FROM partitions WHERE scope=? AND id=? AND state='purged'", (partition.scope, partition.id))
 				self.db.execute("INSERT INTO partitions VALUES (?, ?, ?, ?, ?, 0, 'active')", (partition.scope, partition.id, partition.kind["kind"], partition.anchor, partition.generation))
 			# NOTE: The anchor is the root population's member from the partition's first batch, mentioned or not.
 			self.db.execute("INSERT INTO instances VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET population = COALESCE(instances.population, excluded.population), "
@@ -557,12 +604,15 @@ class ObservationStore:
 
 	# -- Changes and indexes ------------------------------------------------------
 
-	def changed(self, scope: str, id: str) -> None:
+	def changed(self, scope: str, id: str, *, purged: int | None = None) -> None:
 		"""Move a partition to its scope's next feed position, and rewrite its rows in the indexes of its kind (spec-08
 		"Changes", "Indexes"). Within the caller's transaction: the Python store keeps them at once, as eventually allows."""
-		partition = self.partition(scope, id)
 		self.db.execute("INSERT INTO feeds VALUES (?, ?, 1) ON CONFLICT DO UPDATE SET seq = seq + 1", (scope, EPOCH))
 		(seq,) = self.db.execute("SELECT seq FROM feeds WHERE scope = ?", (scope,)).fetchone()
+		if purged is not None:
+			self.db.execute("INSERT OR REPLACE INTO changes VALUES (?, ?, ?, ?, 0, 'deletion', 1)", (scope, id, seq, purged))
+			return
+		partition = self.partition(scope, id)
 		self.db.execute("INSERT OR REPLACE INTO changes VALUES (?, ?, ?, ?, ?, ?, 0)", (scope, id, seq, partition.generation, partition.head, partition.state))
 		indexes = [item for item in self.indexes.values() if item["kind"] == partition.kind["kind"]]
 		if not indexes:
@@ -730,6 +780,10 @@ class ObservationStore:
 		scope, principal = self.authorize(request, partitionId, "read")
 		partition = self.partition(scope, partitionId)
 		body = body or {}
+		select = body.get("select")
+		cursor = "asOf" in body or isinstance(select, list) and any(isinstance(item, dict) and isinstance(item.get("page"), dict)
+			and "after" in item["page"] for item in select)
+		checkGeneration(partition.generation, body.get("generation", 1 if cursor else partition.generation))
 		include = body.get("include", [])
 		if not isinstance(include, list) or set(include) - {"orphaned", "archived", "deletion"}:
 			raise invalid("include", "include names lifecycle states: orphaned, archived or deletion")
@@ -765,10 +819,11 @@ class ObservationStore:
 			**({"asOf": through} if "asOf" in body else {}), "versions": versions, "observations": observationsToJson(chosen),
 			**({"pages": cursors} if cursors else {})}
 
-	def log(self, request: Any, partitionId: str, after: int = 0, limit: int | None = None) -> Json:
+	def log(self, request: Any, partitionId: str, after: int = 0, limit: int | None = None, generation: int | None = None) -> Json:
 		"""The statements and records after a `seq`, in order, with their stamps (spec-08 "Log")."""
 		scope, principal = self.authorize(request, partitionId, "read")
 		partition = self.partition(scope, partitionId)
+		checkGeneration(partition.generation, generation if generation is not None else 1 if after else partition.generation)
 		if not isinstance(after, int) or not 0 <= after <= partition.head:
 			raise invalid("cursor", f"A log cursor is a seq of the log, at most {partition.head}")
 		size = min(limit or self.limits["logPage"], self.limits["logPage"])

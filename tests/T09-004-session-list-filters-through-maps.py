@@ -151,13 +151,15 @@ def testAMembershipFiltersByAllTheirSourceValues() -> None:
 	assert requests[-1]["body"]["plans"] == ["Starter", "Basic", "Standard"]
 
 
-def testMappedPredicatesCannotOverwriteTheSameParameter() -> None:
+def testMappedPredicatesIntersectAfterReversal() -> None:
 	operator, requests = lister()
 	predicates = [{"field": TOLERANCE, "eq": "Medium"}, {"field": TOLERANCE, "in": ["Low", "Medium"]}]
 	for ordered in (predicates, predicates[::-1]):
-		with pytest.raises(ValueError, match="Session.Unfilterable: .* fills the same parameter more than once"):
-			report(operator, {"filter": {"and": ordered}})
-	assert requests == []
+		assert keys(report(operator, {"filter": {"and": ordered}})) == ["c-3"]
+		assert requests[-1]["body"]["plans"] == ["Standard"]
+	requests.clear()
+	assert not keys(report(operator, {"filter": {"and": [predicates[0], {"field": TOLERANCE, "eq": "Low"}]}}))
+	assert not requests
 
 
 def testAnEqualityOnlyListReadTakesTheValuesWithOneSourceValue() -> None:

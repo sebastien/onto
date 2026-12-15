@@ -52,6 +52,10 @@ Consent
   Subject Marketing|Privacy|Terms
 ```
 
+Here `{key}` means one contact point per use: `Person.Phones[Mobile].Number`
+selects the mobile number. Use this key only if a person can have at most
+one number for each use.
+
 Tell-tale signs: an `Other…` attribute, a number in the name
 (`HasTwoYearsHistory`), or a set of attributes sharing a prefix or suffix.
 

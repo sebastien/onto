@@ -6,6 +6,7 @@ import asyncio
 import copy
 import json
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -259,6 +260,35 @@ def test_request_templates_send_each_distinct_request_once_through_hexa_http(api
 	assert [(fact["field"], fact["value"], fact["source"]) for fact in report["facts"]] == [("bonds.Name", "Acme 5.25% 2030", "instrument/US0000000019")]
 	observations = asyncio.run(engine.retrieve("IssuerBonds", SEED, FIELDS, NOW))
 	assert set(observations.sources.values()) == {"/issuers/C-17/holdings", "instrument/US0000000019"}
+
+
+def testDeclaredChecksFilterBeforeHostChecksAndPreserveSharedResponses():
+	seen = []
+	def check(step, value, response):
+		seen.append(response["data"])
+		return ViewDocument(response["data"], response["source"])
+
+	checks = json.loads(specExample("spec-06-hexa", 0, "checks"))
+	engine = HexaViewOperator(mapper(), MAPPING, {**REQUESTED, "Holdings": replace(REQUESTED["Holdings"], checks=checks)}, SimpleNamespace(check=check))
+	data = {"issuer": {"id": "C-17"}, "data": {"rows": [{"removed": True}]}}
+	def read(doc):
+		return engine.readDocument("Holdings", "C-17", ["RequestSend", {"path": "/issuers"}], {"status": 200, "data": doc})
+	result = read(data)
+	assert result["emptyInputs"] == [ISIN.key] and result["emptyTypes"] == ["Finance/Instrument"]
+	assert seen[0]["data"]["rows"] == [] and data["data"]["rows"] == [{"removed": True}]
+	for invalid in ({"deleted": True}, {"issuer": {"id": "other"}}, {"data": {}}, {"deleted": "false"}):
+		with pytest.raises(ViewReadError):
+			read({**data, **invalid})
+	assert len(seen) == 1
+
+
+def testDeclaredChecksReportTheWrongIdentityBeforeBinding():
+	reads = {**REQUESTED, "Holdings": replace(REQUESTED["Holdings"], checks={"id": "issuer.id"})}
+	engine = HexaViewOperator(mapper(), MAPPING, reads, SimpleNamespace(rootHandle=lambda *args: "Company_A"),
+		operations={"RequestSend": lambda request, context=None: {"status": 200, "data": {"issuer": {"id": "other"}}}})
+	report = asyncio.run(engine.report("IssuerBonds", SEED, FIELDS, NOW))
+	assert any(gap["reason"] == "IdentityMismatch" for gap in report["gaps"])
+	assert not report["facts"]
 
 
 def test_a_checked_response_or_a_failed_request_makes_a_read_unavailable(api):

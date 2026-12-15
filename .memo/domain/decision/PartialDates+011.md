@@ -39,4 +39,4 @@ built-in type.
 - **General union types.** Not proposed.
 
 Sources: `docs/specs/spec-01-ontology.md`, `docs/specs/spec-02-observations.md#date-precision`,
-`docs/skills/onto-modeling/rules/values.md`, `tests/T01-016-ontology-subjects-and-dates.py`
+`docs/ref/modeling/values.md`, `tests/T01-016-ontology-subjects-and-dates.py`

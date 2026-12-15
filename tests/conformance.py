@@ -167,9 +167,9 @@ class RecordingAccess:
 	def recordedDescribe(self, step, value):
 		return self.record("describe", [step, value], lambda: self.access.describe(step, value))
 
-	def recordedDiscover(self, state, provides):
+	def recordedDiscover(self, state, provides, *page):
 		digest = hashlib.sha256(dumps(state).encode()).hexdigest()
-		return self.record("discover", [provides.key if provides else None, digest], lambda: self.access.discover(state, provides), list)
+		return self.record("discover", [provides.key if provides else None, digest, *page], lambda: self.access.discover(state, provides, *page), list)
 
 	def recordedCheck(self, step, value, response):
 		digest = hashlib.sha256(dumps(response).encode()).hexdigest()
@@ -434,7 +434,7 @@ def install() -> None:
 		return method
 
 	ObservationStore.__init__ = storeInit
-	for name in ("append", "merge", "state", "log", "stateMany", "changes", "indexQuery"):
+	for name in ("append", "merge", "purge", "state", "log", "stateMany", "changes", "indexQuery"):
 		setattr(ObservationStore, name, recordedCall(name))
 
 	# NOTE: Sessions (spec-09): an operator's plans and reports, and each session's opens and changes in order, with the

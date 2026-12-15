@@ -7,7 +7,7 @@ import { Failure } from "hexa/shapes.js";
 import { run } from "hexa/runtime.js";
 import { loadBindingProgram } from "./binding.js";
 import { Model } from "./model.js";
-import { requestFor, requestSource, writeRequest } from "./requests.js";
+import { checkedDocument, requestFor, writeRequest } from "./requests.js";
 import { cleanValue, named } from "./stages.js";
 import { typed } from "./types.js";
 import { handleOf, isAbsent, jsonEqual } from "./values.js";
@@ -169,8 +169,7 @@ export class SourceOperator {
 			const request = requestFor(read, key), answer = await exchange(this.effects, request);
 			if (answer.status === 404) return new Map();
 			if (!(answer.status >= 200 && answer.status < 300)) return null;
-			document = this.access?.check ? this.access.check(op.read, key, { request, status: answer.status, data: structuredClone(answer.data),
-				source: requestSource(read, request, key) }).document : answer.data;
+			document = checkedDocument(read, op.read, key, request, answer, this.access).document;
 		} else document = await run(this.effects, fetchDocument, op.read, key);
 		return bind(this.effects, read.bindings.map(id => this.programs[id]), document);
 	}

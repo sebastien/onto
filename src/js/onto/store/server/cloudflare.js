@@ -77,8 +77,9 @@ function remote(stub, identity) {
 		importMerge: (...args) => call("importMerge", ...args),
 		finishMerge: (...args) => call("finishMerge", ...args),
 		append: (principal, body, digest) => call("append", principal, body, digest),
+		purge: (principal, body) => call("purge", principal, body),
 		state: (principal, body) => call("state", principal, body),
-		log: (principal, after, limit) => call("log", principal, after, limit),
+		log: (...args) => call("log", ...args),
 	};
 }
 
@@ -124,6 +125,12 @@ export function cloudflareStore({ bundle }) {
 
 		async finishMerge(identity, ...args) {
 			const result = outcome(() => this.engine(identity).finishMerge(...args));
+			await this.report();
+			return result;
+		}
+
+		async purge(identity, principal, body) {
+			const result = outcome(() => this.engine(identity).purge(principal, body));
 			await this.report();
 			return result;
 		}
@@ -174,8 +181,8 @@ export function cloudflareStore({ bundle }) {
 			return result;
 		}
 
-		async log(identity, principal, after, limit) {
-			const result = outcome(() => this.engine(identity).log(principal, after, limit));
+		async log(identity, principal, after, limit, generation) {
+			const result = outcome(() => this.engine(identity).log(principal, after, limit, generation));
 			await this.report();
 			return result;
 		}

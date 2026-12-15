@@ -301,7 +301,8 @@ projection and a writing binding produce documents for another system.
 | Python library (`onto`) | Parse, validate, format and convert each format; reconcile observations; diff ontologies; coverage; mapping reversal; function execution. Standard library only, Python ≥ 3.14 |
 | CLI (`onto`) | Workspace-aware commands (below); human or `--json` output, diagnostics as `file:line:` |
 | hexa integration | Optional (`onto.integrations.hexa`): compiles bindings and mappings into [hexa](../../hexa/README.md) programs to execute runs, learn formats, re-run and write documents |
-| Agent skills | `onto-modeling` and `onto-review` in `docs/skills/`: how to build and audit a good model |
+| [Modeling guidelines](ref/modeling/README.md) | Design rules, worked examples and a [review checklist](ref/modeling/checklist.md) |
+| Agent skills | [onto-modeling](skills/onto-modeling/SKILL.md) and [onto-review](skills/onto-review/SKILL.md) apply the guidelines when building and reviewing models |
 
 CLI commands, by task:
 

@@ -155,6 +155,25 @@ adapter `access` holds what only the source system knows:
 known to be empty. `fetch` and `check` may raise `ViewReadError` with a
 source-specific reason. No adapter method takes a view name.
 
+**Declared response checks (DEC0021).** A `ViewRead` or `ListRead` with a
+request may declare `checks`, carried unchanged in its bundle. For example:
+
+```checks
+{"id":"issuer.id","deleted":"deleted","collections":{"data.rows":{
+  "deleted":"removed","emptyTypes":["Finance/Instrument"],"emptyInputs":["Exchange/Instrument.Isin"]
+}}}
+```
+
+All checks are optional. Paths traverse object members separated by dots.
+`id` is for a single record only: a missing or different key fails the
+read with `IdentityMismatch`. A true `deleted` flag on the record fails
+with `Deleted`. A collection must be an array of records; omit rows whose
+own deletion flag is true. A flag may be absent or null; other non-boolean
+flags and malformed collections fail with `UnreadableResponse`. When no
+rows remain, add the declared `emptyTypes` and `emptyInputs` to the result.
+Each read checks its own copy before the optional host `check` and binding.
+Filtering does not change the endpoint's count of matching records.
+
 A report or retrieval is one hexa run. A read with a `request` is a
 `RequestSend(request)` effect; any other read is a `DocumentFetch(step, value)`
 effect, which `fetch` answers (plain or `async`). Reads run in waves: a read

@@ -3,13 +3,13 @@ identity: "onto:decision:declared-response-checks"
 created: 2026-11-25T19:44:15.920173+00:00
 updated: 2026-11-25T19:44:36.546429+00:00
 title: Declared response checks for view reads
-status: proposed
-date: 2026-11-25
+status: accepted
+date: 2026-12-16
 code: DEC0021
 ---
 # Declared response checks for view reads
 
-**Status**: proposed (not decided). **Date**: 2026-11-25.
+**Status**: accepted on 2026-12-16. **Proposed**: 2026-11-25.
 
 **Context**: a view read with a request template is a `RequestSend` effect,
 deduplicated within the run. The host's optional
@@ -19,13 +19,13 @@ The integration project implements the same checks twice, in Python (`recorded.p
 JavaScript (the JavaScript host adapter); its recorded next step was to move its catalogue
 to request templates and its checks to `check`.
 
-**Proposal**: declare the common checks (the record is the one asked for,
-deleted rows, empty collections), so that hosts need no code but their
-credentials.
+**Decision**: request reads declare `checks` (spec-06, Rooted retrieval).
+Reject mismatched or deleted records, filter deleted collection rows and
+declare empty collections before the host check. Each read checks its own
+copy so a shared response can serve different projections.
 
 **Alternatives**: keep checks in host code, as now.
 
-**Open questions**: the form and place of the declarations; not designed yet.
 `rootHandle` stays a host hook regardless: a target handle may depend on more
 than the source key.
 

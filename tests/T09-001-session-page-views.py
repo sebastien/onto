@@ -147,6 +147,17 @@ def testAStoreHeldChangeAppendsAtItsVersion() -> None:
 	assert [claim["v"] for claim in claims if claim.get("p") == "Investor.RiskTolerance"] == ["High"]
 
 
+def testSessionChangesAreBoundToTheGenerationRead():
+	store = seeded()
+	stale = opened(store)
+	store.purge(USER, PARTITION, {"generation": 1, "reason": "retention"})
+	store.append(USER, PARTITION, {"generation": 2, "requestId": "risk",
+		"observations": batch(f"{CLIENT}.Investor.RiskTolerance Medium", {CLIENT: "Person"})})
+	edit = {"claims": [{"s": CLIENT, "p": "Investor.RiskTolerance", "v": "High", "version": 1}]}
+	assert asyncio.run(stale.change(edit))["statements"][0]["reason"] == "purged"
+	assert changed(store, edit)["statements"][0]["result"] == "applied"
+
+
 def testAStaleVersionConflicts() -> None:
 	result = changed(seeded(), {"claims": [{"s": CLIENT, "p": "Investor.RiskTolerance", "v": "High", "version": 0}]})
 	statement, = result["statements"]

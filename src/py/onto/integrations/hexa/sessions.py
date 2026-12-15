@@ -291,7 +291,7 @@ class SessionViewOperator(HexaViewOperator):
 					result["gaps"].append({**call, "reason": f"Store.{answer['error']}"})
 				continue
 			outcomes[step["step"]].append(ReadOutcome({anchor}, "ok"))
-			result["calls"].append({**call, "status": "ok", "head": answer["head"]})
+			result["calls"].append({**call, "status": "ok", "head": answer["head"], "generation": answer.get("generation", 1)})
 			data = answer["observations"]
 			for handle, item in data["instances"].items():
 				instances.setdefault(handle, {"type": item["type"]})
@@ -542,6 +542,10 @@ class Session:
 		for partition, indexes in groups.items():
 			subjects = list(dict.fromkeys(operator.subjectOf(statements[index]) for index in indexes))
 			body = self.batch([statements[index] for index in indexes], types, self.homeLinks(subjects, via))
+			for call in (self.report or {}).get("calls", []):
+				if call.get("partition") == partition and "generation" in call:
+					body["generation"] = call["generation"]
+					break
 			try:
 				outcome = self.append(partition, body)
 			except StoreError as error:

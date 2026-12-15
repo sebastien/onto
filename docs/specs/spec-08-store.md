@@ -672,8 +672,23 @@ entries in the reference index.
 - **Tombstone.** The store keeps only the partition ID, its last generation,
   the time, the principal and the reason. Requests naming the purged
   generation are answered `410 purged`.
-- **Recreation.** An append to a purged partition starts a new generation.
-  Cursors of the old one are void.
+- **Request.** `POST /v1/partitions/{id}/purge` requires the `purge` grant,
+  the exact `generation` and a nonempty `reason`. The answer gives
+  `partition`, `generation`, `purged: true` and `recorded`. The feed reports
+  the purged generation with `head: 0`, `state: "deletion"` and `purged: true`.
+  A late report for that generation cannot restore its index rows.
+- **Recreation.** After generation `g` is purged, an append must explicitly
+  name `generation: g + 1` to start again at sequence 1. Validate the entire
+  batch before replacing the tombstone's partition state. Subsequent appends
+  must name that generation too: omission means generation 1, so delayed
+  retries cannot recreate or modify the partition. The same rule applies to
+  merge `generation` (survivor) and `absorbedGeneration` (source).
+  A future generation beyond the expected one is `400 invalid`.
+- **Reads.** State and log reads without a cursor default to the live
+  generation. Send its `generation` with `asOf`, a population continuation,
+  or a nonzero log `after` (query parameter on GET); omission on these
+  reads means generation 1. Old generations return `410 purged`, even
+  when their sequences or request IDs have been reused.
 - **Limits of the index.** The reference index finds only handles. Values that
   identify a person without naming their handle are the store file's
   responsibility (`{privacy=kept}`).

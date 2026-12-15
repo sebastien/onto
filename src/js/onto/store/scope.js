@@ -52,12 +52,20 @@ export class ScopeStore {
 	}
 
 	/** Move a partition to the feed's next position, and rewrite its index rows, from its `change()`. */
-	record(change) {
+	record(change, refresh = true) {
 		return this.storage.transactionSync(() => {
 			const exec = (query, ...bindings) => this.storage.sql.exec(query, ...bindings);
+			// An alarm sent before a purge must never republish the destroyed values.
+			const [prior] = rows(this.storage, "SELECT generation,head,purged FROM changes WHERE partition=?", change.partition);
+			if (prior?.generation > change.generation) return { seq: this.position() };
+			if (prior?.generation === change.generation) {
+				const stale = prior.head > change.head || !refresh && prior.head === change.head;
+				if (prior.purged || !change.purged && stale) return { seq: this.position() };
+			}
 			exec("INSERT INTO feed VALUES (1, ?, ?, 1) ON CONFLICT DO UPDATE SET seq = seq + 1", this.scope, EPOCH);
 			const seq = this.position();
-			exec("INSERT OR REPLACE INTO changes VALUES (?, ?, ?, ?, ?, 0)", change.partition, seq, change.generation, change.head, change.state);
+			exec("INSERT OR REPLACE INTO changes VALUES (?, ?, ?, ?, ?, ?)", change.partition, seq, change.generation, change.head, change.state, change.purged ? 1 : 0);
+			if (change.purged || prior && prior.generation < change.generation) exec("DELETE FROM indexed WHERE partition=?", change.partition);
 			for (const [name, columns] of Object.entries(change.rows ?? {}))
 				if (Object.hasOwn(this.indexes, name)) exec("INSERT OR REPLACE INTO indexed VALUES (?, ?, ?, ?, ?)", name, change.partition, change.anchor, change.state, canonical(columns));
 			return { seq };

@@ -11,7 +11,7 @@
 import { Model, QUALIFIERS, unkeyed } from "../model.js";
 import { claimOrder, compareClaims } from "../observations.js";
 import { StoreError, invalid } from "./errors.js";
-import { RE_DURATION, RE_NAME, RE_PATH, canonicalNumber, dateValue, compareDates, compareTimestamps, decimalParts, parseInterval, referenceHandles, printText, timestampValue, valueKey } from "../values.js";
+import { RE_DURATION, RE_NAME, RE_PATH, canonicalNumber, dateValue, compareDates, compareDecimals, compareTimestamps, decimalParts, parseInterval, referenceHandles, printText, timestampValue, valueKey } from "../values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -127,14 +127,6 @@ function jsonClaim(value, retract) {
 function integral(text) {
 	const { coefficient, exponent } = decimalParts(text);
 	return exponent >= 0 || coefficient % 10n ** BigInt(-exponent) === 0n;
-}
-
-/** Exact comparison of two decimals' parts. */
-function compareDecimals(left, right) {
-	const scale = Math.min(left.exponent, right.exponent);
-	const a = (left.negative ? -1n : 1n) * left.coefficient * 10n ** BigInt(left.exponent - scale);
-	const b = (right.negative ? -1n : 1n) * right.coefficient * 10n ** BigInt(right.exponent - scale);
-	return a < b ? -1 : a > b ? 1 : 0;
 }
 
 /** The members of a value: a set's, or the value itself. */

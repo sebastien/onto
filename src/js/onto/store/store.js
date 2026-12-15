@@ -119,7 +119,9 @@ export class ObservationStore {
 			throw invalid("merge", "Confirm two distinct partitions of the same kind");
 		const [otherScope, otherPrincipal] = await this.authorize(request, absorbed, "merge");
 		if (scope !== otherScope || principal !== otherPrincipal) throw new StoreError(403, "forbidden", "Merge grants must match");
-		const operation = { principal, requestId, absorbed }, key = canonical({ ...operation, partitionId });
+		const operation = { principal, requestId, absorbed, ...(Object.hasOwn(body, "generation") ? { generation: body.generation } : {}),
+			...(Object.hasOwn(body, "absorbedGeneration") ? { absorbedGeneration: body.absorbedGeneration } : {}) };
+		const key = canonical({ ...operation, partitionId });
 		const keep = this.partition(scope, partitionId), source = this.partition(scope, absorbed);
 		let answer = await keep.checkMerge(operation);
 		if (!answer) {
@@ -138,6 +140,17 @@ export class ObservationStore {
 		return answer;
 	}
 
+	/** Purge exactly one generation, under the host's purge grant. */
+	async purge(request, partitionId, body) {
+		const [scope, principal] = await this.authorize(request, partitionId, "purge");
+		if (typeof body?.reason !== "string" || !body.reason.trim()) throw invalid("reason", "A purge requires a reason");
+		if (bytes(canonical(body)) > this.limits.requestBytes) throw new StoreError(413, "too_large", "The request is larger than the store accepts");
+		const partition = this.partition(scope, partitionId);
+		const answer = await partition.purge(principal, body);
+		if (!this.partitionFor) await this.scope(scope).record(partition.change());
+		return answer;
+	}
+
 	/** Append a batch to a partition: whole or not at all (spec-08 "Batches"). */
 	async append(request, partitionId, body) {
 		const [scope, principal] = await this.authorize(request, partitionId, "append");
@@ -148,7 +161,7 @@ export class ObservationStore {
 		const digest = await sha256(canonical({ observations: body.observations ?? null, expect: body.expect ?? [], links: body.links ?? [] }));
 		const answer = await partition.append(principal, body, digest);
 		// NOTE: A partition in this process reports its change at once; a remote one does, from its own alarm.
-		if (!this.partitionFor) await this.scope(scope).record(partition.change());
+		if (!this.partitionFor) await this.scope(scope).record(partition.change(), false);
 		return answer;
 	}
 
@@ -169,9 +182,9 @@ export class ObservationStore {
 	}
 
 	/** The statements and records after a `seq`, in order, with their stamps (spec-08 "Log"). */
-	async log(request, partitionId, after = 0, limit = null) {
+	async log(request, partitionId, after = 0, limit = null, generation = null) {
 		const [scope, principal] = await this.authorize(request, partitionId, "read");
-		return await this.partition(scope, partitionId).log(principal, after, limit);
+		return await this.partition(scope, partitionId).log(principal, after, limit, generation);
 	}
 
 	/** Selections of several partitions, each authorized and answered on its own (spec-08 "Several partitions"). */

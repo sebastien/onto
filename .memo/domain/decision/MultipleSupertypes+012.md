@@ -52,4 +52,4 @@ binary relation end types.
   what is unknown and reporting only contradictions.
 
 Sources: `docs/specs/spec-01-ontology.md#shared-subjects`, `docs/specs/spec-02-observations.md`,
-`docs/skills/onto-modeling/rules/relations.md`, `tests/T01-016-ontology-subjects-and-dates.py`
+`docs/ref/modeling/relations.md`, `tests/T01-016-ontology-subjects-and-dates.py`

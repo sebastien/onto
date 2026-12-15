@@ -97,6 +97,12 @@ Task -concerns/isConcernOf-> Subject
 When a source value cannot be mapped, keep the raw value with the observation or
 in the mapping layer. Do not add a `Source…` or `Legacy…` twin to the model.
 
+An unresolved name is different from an uninterpreted code. If you know the
+referrer's name, keep it in `ReferrerLabel` and assert the relation only when
+you identify the person ([4.8](decomposition.md#48-keep-the-unresolved-wording-beside-the-resolved-link)).
+If you cannot establish what a code means, retain it with its source and
+report the mapping gap. A label must mean something outside the source system.
+
 ```text
 DON'T   Product.Type, Product.SourceType, Product.LegacyCategory
 DO      Product.Type          # the mapping reports the values it could not map

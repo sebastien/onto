@@ -14,7 +14,7 @@ import { StoreError } from "./errors.js";
 //
 // -----------------------------------------------------------------------------
 
-const RE_PARTITION = /^\/v1\/partitions\/([^/]+)\/(statements|merge|state|log)$/;
+const RE_PARTITION = /^\/v1\/partitions\/([^/]+)\/(statements|merge|purge|state|log)$/;
 const RE_INDEX = /^\/v1\/indexes\/([^/]+)\/query$/;
 const RE_CURSOR = /^(0|[1-9][0-9]*)$/;
 const LOCAL = ["localhost", "127.0.0.1", "[::1]"];
@@ -98,9 +98,10 @@ export function storeHandler(store, { origins = [], prefix = "" } = {}) {
 				}
 				let partition;
 				try { partition = decodeURIComponent(match[1]); } catch { fail(400, "invalid", "Malformed partition ID encoding", { check: "partition" }); }
-				if (match[2] === "log") return answer(await store.log(request, partition, integer(url, "after", 0), integer(url, "limit", null)), 200, headers);
+				if (match[2] === "log") return answer(await store.log(request, partition, integer(url, "after", 0), integer(url, "limit", null), integer(url, "generation", null)), 200, headers);
 				const body = await readJson(request, limit);
 				if (match[2] === "merge") return answer(await store.merge(request, partition, body), 200, headers);
+				if (match[2] === "purge") return answer(await store.purge(request, partition, body), 200, headers);
 				return answer(await (match[2] === "statements" ? store.append(request, partition, body) : store.state(request, partition, body)), 200, headers);
 			} catch (error) {
 				if (error instanceof StoreError) return answer(error.toJSON(), error.status, headers);

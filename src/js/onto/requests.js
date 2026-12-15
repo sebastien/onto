@@ -19,6 +19,54 @@ export const REQUEST_KEYS = ["method", "path", "api", "query", "headers", "body"
 const RE_PLACEHOLDER = /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
 const ABSENT = Symbol("absent");
 
+/** A read failure the host attributes to the source; its `reason` is reported. */
+export class ViewReadError extends Error {
+	constructor(message, reason = "UnreadableResponse") {
+		super(message);
+		this.reason = reason;
+	}
+}
+
+/** The value at a dotted path of a response, or undefined. */
+export function responseValue(data, path) {
+	for (const step of path.split(".")) data = data && typeof data === "object" && !Array.isArray(data) && Object.hasOwn(data, step) ? data[step] : undefined;
+	return data;
+}
+
+function deleted(record, rule) {
+	const flag = rule.deleted ? responseValue(record, rule.deleted) : null;
+	if (!record || typeof record !== "object" || Array.isArray(record) || flag != null && typeof flag !== "boolean")
+		throw new ViewReadError("Expected a record with an optional boolean deletion flag");
+	return flag;
+}
+
+/** Run checks on a private copy, including for preparatory reads of source operations. */
+export function checkedDocument(read, name, value, request, result, access) {
+	const source = requestSource(read, request, value), checks = read.checks, host = typeof access?.check === "function";
+	const data = checks || host ? structuredClone(result.data) : result.data;
+	const emptyTypes = [], emptyInputs = [];
+	if (checks && Object.keys(checks).length) {
+		if (checks.id && responseValue(data, checks.id) !== value)
+			throw new ViewReadError("Response id does not match the requested key", "IdentityMismatch");
+		if (deleted(data, checks)) throw new ViewReadError("The requested record was deleted", "Deleted");
+		for (const [path, rule] of Object.entries(checks.collections ?? {})) {
+			const rows = responseValue(data, path);
+			if (!Array.isArray(rows)) throw new ViewReadError(`Expected a collection at ${path}`);
+			let kept = 0;
+			for (const row of rows) if (!deleted(row, rule)) rows[kept++] = row;
+			rows.length = kept;
+			if (!kept) {
+				emptyTypes.push(...(rule.emptyTypes ?? []));
+				emptyInputs.push(...(rule.emptyInputs ?? []));
+			}
+		}
+	}
+	if (!host) return { document: data, source, emptyTypes, emptyInputs };
+	const response = access.check(name, value, { request, status: result.status, data, source });
+	return { document: response.document, source: response.source, emptyTypes: [...(response.emptyTypes ?? []), ...emptyTypes],
+		emptyInputs: [...(response.emptyInputs ?? []), ...emptyInputs] };
+}
+
 // -----------------------------------------------------------------------------
 //
 // UTILITIES

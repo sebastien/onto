@@ -43,6 +43,7 @@ class ViewRead:
 	source: str | None = None
 	selects: dict[str, str | dict] | None = None
 	via: str | None = None
+	checks: dict | None = None
 
 	@property
 	def key(self) -> str:
@@ -89,6 +90,7 @@ class ListSort:
 	default: str | None = None
 	defaultDirection: str = "asc"
 	sourceFields: tuple[str, ...] = ()
+	multiple: bool = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -133,10 +135,11 @@ class ListRead:
 	total: str | None = None
 	absent: str = "omit"
 	input: ViewInput | None = field(default=None, init=False)
-	provides: ViewInput | None = field(default=None, init=False)
+	provides: ViewInput | None = None
 	source: str | None = field(default=None, init=False)
 	selects: dict | None = field(default=None, init=False)
-	via: str | None = field(default=None, init=False)
+	via: str | None = None
+	checks: dict | None = None
 
 	@property
 	def key(self) -> str:
@@ -161,6 +164,8 @@ class ListRead:
 				parameters[name] = replace(parameter, of=owner)
 			attrs = [parameter.attr] if isinstance(parameter, ListFilter) else list(parameter.spellings) if isinstance(parameter, ListSort) else []
 			if isinstance(parameter, ListSort):
+				if not isinstance(parameter.multiple, bool):
+					raise ValueError(f"{name}: multiple must be a boolean")
 				if parameter.default is not None and parameter.default not in parameter.spellings:
 					raise ValueError(f"{name}: a list sort's default is one of its attributes")
 				if parameter.defaultDirection not in ("asc", "desc"):
@@ -195,7 +200,9 @@ class ListRead:
 		parts = [parameter.part for parameter in self.parameters.values() if isinstance(parameter, ListPage)]
 		if len(parts) != len(set(parts)):
 			raise ValueError("a list read has at most one page number and one page size")
-		read = ListRead(self.rows, self.bindings, self.request, parameters, self.total, self.absent)
+		if self.provides and (self.provides.path == self.rows or self.provides.many):
+			raise ValueError("a list read provides a scalar key of a related type")
+		read = replace(self, parameters=parameters)
 		read.input = ViewInput("query", self.rows, key, many=True)
 		return read
 
@@ -329,11 +336,15 @@ def planReadSteps(model: Model, view: RootedView, reads: dict[str, ViewRead], li
 	# NOTE: Several reads may provide a key along links the view takes it along: the reads keyed by it take every key
 	# they discover. A read providing its key without a link would give every view its keys: it provides one alone.
 	providers, reached = {seedKey: first[:1]}, set(first)
+	if first and (provided := reads[first[0]].provides) and admits(links.get(first[0])):
+		providers[provided.key] = first
 	while ready := [(name, read) for name, read in reads.items() if name not in reached and name not in lists and read.key in providers]:
 		for name, read in ready:
 			reached.add(name)
 			if read.provides and (key := read.provides.key) != seedKey and admits(links.get(name)):
 				others = providers.setdefault(key, [])
+				if others and others[0] in lists and read.key == seedKey:
+					continue
 				if others and (name not in links or any(other not in links for other in others)):
 					raise ValueError(f"ambiguous providers of {key}: {', '.join(others)}, {name} (a provider without via must be the only one)")
 				others.append(name)

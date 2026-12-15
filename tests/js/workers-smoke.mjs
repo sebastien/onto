@@ -121,6 +121,13 @@ try {
 	await runtime.dispose();
 	runtime = await start();
 	assert.deepEqual(await client().merge("Client/Person_U2", merge), result);
+	await client().purge(PARTITION, { generation: 1, reason: "retention" });
+	await runtime.dispose();
+	runtime = await start();
+	await assert.rejects(client().append(PARTITION, { requestId: "r1", observations: batch }), error => error.status === 410);
+	assert.equal((await client().append(PARTITION, { requestId: "r1", observations: batch, generation: 2 })).generation, 2);
+	await assert.rejects(client().log(PARTITION, { after: 1, generation: 1 }), error => error.status === 410);
+	assert.equal((await client().log(PARTITION, { after: 1, generation: 2 })).entries.length, 7);
 	console.log("Workers smoke passed: confirmed merges, appends, retries, state, log and batch reads, preconditions, refusals, and the change feed and indexes over SQLite Durable Objects, with dropped reports made again");
 } finally {
 	await runtime?.dispose();

@@ -110,6 +110,21 @@ test("servers read the change feed and query indexes; others may not", async () 
 	await expect(server.client.indexQuery("Nowhere", { filter: { exists: "checks.Method" } })).rejects.toMatchObject({ status: 404 });
 });
 
+test("a delayed alarm cannot restore a purged index row or overwrite the next generation", async () => {
+	const store = new ObservationStore(BUNDLE, { storageFor: () => sqlite(), authorize: () => ({ scope: "adviser-app", principal: "admin" }) });
+	const scope = store.scope("adviser-app");
+	await store.append(null, PARTITION, { requestId: "r", observations: BATCH });
+	const old = store.partition("adviser-app", PARTITION).change();
+	await store.purge(null, PARTITION, { generation: 1, reason: "retention" });
+	const gone = store.partition("adviser-app", PARTITION).change();
+	scope.record(old);
+	expect(scope.changes().entries[0].purged).toBe(true);
+	expect(scope.indexQuery("ClientChecks", { filter: { exists: "checks.Method" } }).partitions).toEqual([]);
+	await store.append(null, PARTITION, { requestId: "r", generation: 2, observations: BATCH });
+	scope.record(gone);
+	expect(scope.changes().entries[0]).toMatchObject({ generation: 2, purged: false });
+});
+
 test("browsers of listed origins may call it, others may not", async () => {
 	const { handler } = served({ origins: ["https://app.example"] });
 	const preflight = await handler.fetch(new Request("http://localhost/v1/state", { method: "OPTIONS", headers: { Origin: "https://app.example" } }));

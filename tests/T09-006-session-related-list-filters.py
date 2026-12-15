@@ -189,6 +189,32 @@ def report(operator, *predicates, view="Applications"):
 	return asyncio.run(operator.report(view, {"ids": {"filter": {"and": list(predicates)}}}))
 
 
+@pytest.mark.parametrize("paged", [True, False])
+def testListProvidesOnlyTheCurrentPagesRelatedKeys(paged):
+	keys = ViewInput("deal", "Crm/Deal", "Id")
+	binding = loadBinding(CRM, Source("list.bind", BINDING_TEXT.split("  Provider <-")[0]))
+	listRead = ListRead("Crm/Application", [binding], {"path": "/apps", "query": {"page": "{page}"}} if paged else {"path": "/apps"},
+		{"page": ListPage("number")} if paged else {}, provides=keys, via="App/Application.isSubmittedAs")
+	detail = loadBinding(CRM, Source("deal.bind", "@binding Crm\nDeal <- $ {id=id}\n  Id <- id\n  Provider <- provider\n"))
+	reads = {"details": ViewRead(keys, [detail], request={"path": "/deal/{deal}"})}
+	requests = []
+
+	def send(request, context=None):
+		path = request["path"]
+		requests.append(path)
+		data = {"rows": ROWS[1:] if paged else ROWS} if path == "/apps" else ROWS[1]["deals"][0]
+		return {"status": 200, "data": data}
+
+	operator = HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, reads,
+		SimpleNamespace(rootHandle=lambda _input, key, kind: sourceQualifiedHandle(kind, "Crm", _input.path.split("/")[-1], key)),
+		operations={"RequestSend": send}, lists={"applications": listRead})
+	result = asyncio.run(operator.report("Applications", {"ids": {"page": {"number": 2}}}, ["Deal.Provider"]))
+	assert requests == ["/apps", "/deal/b1"]
+	assert result["calls"][0]["discovered"] == {"deal": ["b1"]}
+	assert [row["key"] for row in result["rows"]] == ["b"]
+	assert [fact["value"] for fact in result["facts"] if fact["field"] == "Deal.Provider"] == ["Bank"]
+
+
 def testPredicatesOnOnePopulationMatchTheSameRelatedRow() -> None:
 	operator, requests = applications()
 	result = report(operator, {"field": "Deal.Provider", "eq": "Bank"}, {"field": "Deal.State", "eq": "Settled"},

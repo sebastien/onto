@@ -164,6 +164,14 @@ export function decimalParts(text) {
 	return { negative: sign === "-", coefficient: BigInt((whole + fraction) || "0"), exponent: Number(exponent) - fraction.length };
 }
 
+/** Exact comparison of two decimals' parts. */
+export function compareDecimals(left, right) {
+	const scale = Math.min(left.exponent, right.exponent);
+	const a = (left.negative ? -1n : 1n) * left.coefficient * 10n ** BigInt(left.exponent - scale);
+	const b = (right.negative ? -1n : 1n) * right.coefficient * 10n ** BigInt(right.exponent - scale);
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /** A plain (exponent-free) spelling of coefficient × 10^exponent, without trailing fraction zeros. */
 export function plainDecimal({ negative, coefficient, exponent }) {
 	if (coefficient === 0n) return "0";

@@ -4,12 +4,12 @@ created: 2026-12-02T18:04:57.133090+00:00
 updated: 2026-12-02T18:40:00.610145+00:00
 code: DEC0042
 title: A list read provides keys to the reads of the records its rows name
-status: proposed
-date: "2026-12-03"
+status: accepted
+date: "2026-12-16"
 ---
 # A list read provides keys to the reads of the records its rows name
 
-**Status**: proposed (not decided). **Date**: 2026-12-03.
+**Status**: accepted on 2026-12-16. **Proposed**: 2026-12-03.
 
 **Context**: spec-09 "Rows" plans a list view's remaining obligations "for
 all rows of a page at once: one store read of every row's partition, and
@@ -49,7 +49,7 @@ DEC0032 (rejected) keeps one provided key per read, several reads of one
 request providing one key each. A list view has one list read
 (`planReadSteps` rejects several), so that form does not apply to it.
 
-**Decision** (proposed):
+**Decision**:
 - **Declaration.** A list read may declare `provides` and `via`, as reads do
   (spec-06 "Rooted retrieval"): one key of a source type its rows name, and
   the link along which it is discovered, such as
@@ -60,6 +60,9 @@ request providing one key each. A list view has one list read
   default as the values of the provided attribute on bound instances of its
   type. They are kept apart from the rows' keys, each once, in the response's
   order.
+- **Local paging.** Follow references from selected source rows only.
+  Unlinked records need the host's `discover(state, provides, rowKeys)`
+  to avoid issuing follow-up reads for another page.
 - **Planning.** In a list view, the list read provides the view's key and,
   when the view takes it (spec-06 `via`), its provided key. Reads keyed by
   the provided key run in the next wave, once per distinct key across the

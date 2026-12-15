@@ -24,6 +24,8 @@ const STAMPS = ["seq", "recorded", "principal", "requestId", "bundle", "retract"
 // The author of the link a merge writes between two anchors; only the store writes as it (spec-08).
 const MERGE_AUTHOR = "store:merge";
 const SCHEMA = `
+CREATE TABLE IF NOT EXISTS tombstone (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL,
+	recorded TEXT NOT NULL, principal TEXT NOT NULL, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS partition (id INTEGER PRIMARY KEY CHECK(id = 1), scope TEXT NOT NULL, partition TEXT NOT NULL, kind TEXT NOT NULL,
 	anchor TEXT NOT NULL, generation INTEGER NOT NULL, head INTEGER NOT NULL, state TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries (generation INTEGER NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (generation, seq));
@@ -62,6 +64,11 @@ export function handlesOf(statement) {
 }
 
 const rows = (storage, query, ...bindings) => storage.sql.exec(query, ...bindings).toArray();
+
+function checkGeneration(expected, given) {
+	if (!Number.isSafeInteger(given) || given < 1 || given > expected) throw invalid("generation", "Expected the current generation");
+	if (given < expected) throw new StoreError(410, "purged", "This generation was purged");
+}
 
 /**
  * A value as index columns hold it: its spec-02 JSON encoding, a number as its canonical decimal text, each member of a
@@ -135,11 +142,28 @@ export class PartitionStore {
 		return (statement.same ?? statement.distinct)[0];
 	}
 
+	/** Destroy the named generation, including retries, reads and merge receipts. */
+	purge(principal, body) {
+		const partition = this.existing();
+		checkGeneration(partition.generation, body.generation);
+		if (rows(this.storage, "SELECT token FROM outgoing WHERE answer IS NULL").length) throw new StoreError(409, "merge", "Merge in progress");
+		const recorded = timeText(this.clock());
+		return this.storage.transactionSync(() => {
+			for (const table of ["entries", "instances", "versions", "outgoing", "merges", "retries", "reads"])
+				this.storage.sql.exec(`DELETE FROM ${table}`);
+			this.storage.sql.exec("INSERT OR REPLACE INTO tombstone VALUES (1,?,?,?,?)", partition.generation, recorded, principal, body.reason);
+			this.storage.sql.exec("UPDATE partition SET head=0,state='purged'");
+			return { partition: this.id, generation: partition.generation, purged: true, recorded };
+		});
+	}
+
 	// -- Merges ------------------------------------------------------------------
 
 	/** Freeze the source until the destination acknowledges the import. */
 	prepareMerge(key) {
 		const source = this.existing();
+		const { absorbedGeneration = 1 } = JSON.parse(key);
+		checkGeneration(source.generation, absorbedGeneration);
 		const [reservation] = rows(this.storage, "SELECT token, answer FROM outgoing");
 		if (reservation?.token === key && reservation.answer) return { answer: JSON.parse(reservation.answer) };
 		if (source.state !== "active") throw new StoreError(409, "lifecycle", `Partition '${this.id}' is ${source.state}`);
@@ -157,12 +181,13 @@ export class PartitionStore {
 	}
 
 	/** The receipt of a merge already made with this request ID, or `null` when the destination can take it. */
-	checkMerge({ requestId, absorbed, principal }) {
+	checkMerge({ requestId, absorbed, principal, generation = 1 }) {
+		const keep = this.existing();
+		checkGeneration(keep.generation, generation);
 		const [row] = rows(this.storage, "SELECT principal,answer FROM merges WHERE request=?", requestId);
 		if (row && row.principal === principal && JSON.parse(row.answer).absorbed === absorbed) return JSON.parse(row.answer);
 		if (row || rows(this.storage, "SELECT request FROM retries WHERE request=?", requestId).length)
 			throw new StoreError(409, "request_reused", "This request ID was used for another operation");
-		const keep = this.existing();
 		if (keep.state !== "active") throw new StoreError(409, "lifecycle", `Partition '${this.id}' is ${keep.state}`);
 		if (rows(this.storage, "SELECT token FROM outgoing").length) throw new StoreError(409, "merge", "Merge in progress");
 		return null;
@@ -206,10 +231,11 @@ export class PartitionStore {
 
 	/** Orphan the source once the destination holds its entries, keeping the answer for a retry. */
 	finishMerge(key, answer) {
+		const source = this.existing(), { principal, requestId, absorbedGeneration = 1 } = JSON.parse(key);
+		checkGeneration(source.generation, absorbedGeneration);
 		const [row] = rows(this.storage, "SELECT answer FROM outgoing WHERE token=?", key);
 		if (!row) throw new StoreError(409, "merge", "Missing merge reservation");
 		if (row.answer) return JSON.parse(row.answer);
-		const source = this.existing(), { principal, requestId } = JSON.parse(key);
 		const record = { principal, requestId, recorded: answer.recorded, bundle: this.bundle.revision,
 			seq: source.head + 1, state: "orphaned", reason: "merged", survivor: answer.partition };
 		return this.storage.transactionSync(() => {
@@ -227,7 +253,14 @@ export class PartitionStore {
 	 * (spec-08 "Batches"). `digest` is the SHA-256 of the batch's canonical payload, which identifies a retry.
 	 */
 	append(principal, body, digest) {
-		const partition = this.load(), now = this.clock();
+		const partition = this.load();
+		if (partition.state === "purged") {
+			partition.generation++;
+			partition.state = "active";
+			partition.exists = false;
+		}
+		checkGeneration(partition.generation, Object.hasOwn(body, "generation") ? body.generation : 1);
+		const now = this.clock();
 		if (rows(this.storage, "SELECT request FROM merges WHERE request=?", body.requestId).length)
 			throw new StoreError(409, "request_reused", "This request ID was used for another operation");
 		if (rows(this.storage, "SELECT token FROM outgoing WHERE answer IS NULL").length) throw new StoreError(409, "merge", "Merge in progress");
@@ -392,7 +425,7 @@ export class PartitionStore {
 		return this.storage.transactionSync(() => {
 			let first = start;
 			const moved = new Map();
-			if (!partition.exists) exec("INSERT INTO partition VALUES (1, ?, ?, ?, ?, ?, 0, 'active')", this.scope, this.id, this.kind.kind, this.anchor, generation);
+			if (!partition.exists) exec("INSERT OR REPLACE INTO partition VALUES (1, ?, ?, ?, ?, ?, 0, 'active')", this.scope, this.id, this.kind.kind, this.anchor, generation);
 			// NOTE: The anchor is the root population's member from the partition's first batch, mentioned or not.
 			exec("INSERT INTO instances VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET population = COALESCE(instances.population, excluded.population), "
 				+ "first = COALESCE(instances.first, excluded.first)", generation, this.anchor, types[this.anchor], this.root.name, start);
@@ -434,7 +467,8 @@ export class PartitionStore {
 	 * state, and its row in each index of its kind, each column the values its population's subjects hold at its slot.
 	 */
 	change() {
-		const partition = this.existing(), rows = {};
+		const partition = this.load(), rows = {};
+		if (partition.state === "purged") return { partition: this.id, generation: partition.generation, head: 0, state: "deletion", purged: true };
 		const indexes = (this.bundle.indexes ?? []).filter(index => index.kind === this.kind.kind);
 		const state = indexes.length ? this.reconcile(partition, this.statements(partition)) : null;
 		for (const index of indexes) {
@@ -463,6 +497,7 @@ export class PartitionStore {
 	existing() {
 		const partition = this.load();
 		if (!partition.exists) throw new StoreError(404, "not_found", `Partition '${this.id}' was never appended to`);
+		if (partition.state === "purged") throw new StoreError(410, "purged", "This generation was purged", { generation: partition.generation });
 		return partition;
 	}
 
@@ -531,6 +566,8 @@ export class PartitionStore {
 	state(principal, body = {}) {
 		const partition = this.existing();
 		body = body ?? {};
+		const cursor = Object.hasOwn(body, "asOf") || Array.isArray(body.select) && body.select.some(item => Object.hasOwn(item?.page ?? {}, "after"));
+		checkGeneration(partition.generation, Object.hasOwn(body, "generation") ? body.generation : cursor ? 1 : partition.generation);
 		const include = body.include ?? [];
 		if (!Array.isArray(include) || include.some(item => !["orphaned", "archived", "deletion"].includes(item)))
 			throw invalid("include", "include names lifecycle states: orphaned, archived or deletion");
@@ -564,8 +601,9 @@ export class PartitionStore {
 	}
 
 	/** The statements and records after a `seq`, in order, with their stamps (spec-08 "Log"). */
-	log(principal, after = 0, limit = null) {
+	log(principal, after = 0, limit = null, generation = null) {
 		const partition = this.existing();
+		checkGeneration(partition.generation, generation ?? (after ? 1 : partition.generation));
 		if (!Number.isInteger(after) || after < 0 || after > partition.head) throw invalid("cursor", `A log cursor is a seq of the log, at most ${partition.head}`);
 		const size = Math.min(limit || this.limits.logPage, this.limits.logPage);
 		const found = rows(this.storage, "SELECT seq, kind, body FROM entries WHERE generation = ? AND seq > ? ORDER BY seq LIMIT ?", partition.generation, after, size);

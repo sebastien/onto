@@ -219,6 +219,7 @@ def listParameterJson(item) -> dict:
 		return {"kind": "keys", "mode": item.mode, "limit": item.limit}
 	if isinstance(item, ListSort):
 		return {"kind": "sort", "spellings": dict(item.spellings), **({"default": item.default} if item.default is not None else {}),
+			**({"multiple": True} if item.multiple else {}),
 			**({"defaultDirection": item.defaultDirection} if item.defaultDirection != "asc" else {}),
 			**({"sourceFields": list(item.sourceFields)} if item.sourceFields else {})}
 	if isinstance(item, ListDirection):
@@ -287,6 +288,7 @@ def catalogueJson(catalogue) -> dict:
 		keys = [register(catalogue.binder.compile(binding)) for binding in read.bindings]
 		reads[step] = {"input": inputJson(read.input), **({"provides": inputJson(read.provides)} if read.provides else {}), "bindings": keys,
 			"bindingNames": [binding.header.get("name", binding.ontology) for binding in read.bindings],
+			**({"checks": read.checks} if read.checks else {}),
 			**({"request": requestTemplate(read)} if read.request is not None else {}), **({"source": read.source} if read.source is not None else {}),
 			**({"list": {"rows": read.rows, **({"total": read.total} if read.total else {}), **({"absent": read.absent} if read.absent != "omit" else {}),
 				"parameters": {key: listParameterJson(item) for key, item in read.parameters.items()}}} if isinstance(read, ListRead) else {})}

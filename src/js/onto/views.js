@@ -30,9 +30,9 @@ import { arithmetic } from "./functions.js";
 import { loadMappingProgram } from "./mapping.js";
 import { Model, unkeyed } from "./model.js";
 import { observationsFromJson, reconcileObservations, sourceState, sourceToken } from "./observations.js";
-import { listRequestFor, requestFor, requestSource, requestTemplate } from "./requests.js";
+import { ViewReadError, checkedDocument, listRequestFor, requestFor, requestTemplate, responseValue } from "./requests.js";
 import {
-	RE_NAME, RE_PATH, activeHandles, canonicalNumber, intersectIntervals, jsonEqual, observationStatus, pyJson, referenceHandles, timestampValue, valueKey,
+	RE_NAME, RE_PATH, activeHandles, canonicalNumber, compareDecimals, compareTimestamps, decimalParts, intersectIntervals, jsonEqual, observationStatus, pyJson, referenceHandles, timestampValue, valueKey,
 } from "./values.js";
 
 // -----------------------------------------------------------------------------
@@ -196,13 +196,7 @@ function selectionProfile(options) {
 	return PROFILES.get(name);
 }
 
-/** A read failure the host attributes to the source; its `reason` is reported. */
-export class ViewReadError extends Error {
-	constructor(message, reason = "UnreadableResponse") {
-		super(message);
-		this.reason = reason;
-	}
-}
+export { ViewReadError };
 
 // -----------------------------------------------------------------------------
 //
@@ -342,12 +336,6 @@ export class Evidence {
 }
 
 /** Plan, read, map and project the rooted views of a bundle. */
-/** The value at a dotted path of a response, or undefined. */
-function responseValue(data, path) {
-	for (const step of path.split(".")) data = data && typeof data === "object" && !Array.isArray(data) ? data[step] : undefined;
-	return data;
-}
-
 export class ViewOperator {
 	/**
 	 * `implementations`: the code of declared library functions, by `Namespace/Name`. `operations`: hexa host
@@ -498,7 +486,15 @@ export class ViewOperator {
 				const results = effects.size ? yield* send(env, [...effects.values()]) : [];
 				[...effects.keys()].forEach((key, index) => sent.set(key, results[index]));
 				for (const name of names) outputs.set(name, []);
-				for (const [name, value, item] of items) outputs.get(name).push(yield* operator.readProcess(env, name, value, item, sent.get(item.key)));
+				for (const [name, value, item] of items) {
+					const output = yield* operator.readProcess(env, name, value, item, sent.get(item.key));
+					const limit = operator.views[view].max ?? 100;
+					if (output.related?.length > limit) {
+						output.gaps.push({ step: name, reason: "KeyLimit", limit });
+						output.related.length = limit;
+					}
+					outputs.get(name).push(output);
+				}
 			}
 			const logs = steps.flatMap(name => outputs.get(name).flatMap(output => output.status === "ok" ? output.logs : []));
 			return { values, outputs, mapped: logs.length ? unwrap(yield* operator.mapping.stages.MappingRead(env, sourceState(operator.sourceModel, logs))) : null };
@@ -520,7 +516,7 @@ export class ViewOperator {
 				result.gaps.push(...output.gaps);
 				if (ok) {
 					for (const key of output.emptyInputs) emptyInputs.add(key);
-					if (read.provides) receipt.discovered = { [read.provides.name]: output.discovered };
+					if (read.provides) receipt.discovered = { [read.provides.name]: output.related ?? output.discovered };
 				} else result.gaps.push({ step: name, input: receipt.input, reason: output.reason, ...readDetail(output.failure) });
 				const keys = read.list ? output.discovered ?? [] : [value];
 				const handles = new Set(keys.flatMap(key => this.bundle.inputTargets[read.input.key].map(kind => this.access.rootHandle(read.input, key, kind))));
@@ -575,7 +571,6 @@ export class ViewOperator {
 			const entry = Object.hasOwn(filters, operator) ? filters[operator] : null;
 			if (!entry) throw new Error(`Session.Unfilterable: ${view} cannot filter ${predicate.field} by ${operator}`);
 			requirements.push(...Object.entries(entry.requires ?? {}));
-			if (Object.hasOwn(parameters, entry.parameter)) throw new Error(`Session.Unfilterable: ${predicate.field} fills the same parameter more than once`);
 			if (entry.bound) {
 				try {
 					value = reverseBound(value, entry.bound);
@@ -594,7 +589,16 @@ export class ViewOperator {
 				const sources = items.flatMap(item => entry.values[item]);
 				value = listed ? [...new Set(sources)] : sources[0];
 			}
-			parameters[entry.parameter] = value;
+			const key = entry.parameter, previous = parameters[key];
+			if (!Object.hasOwn(parameters, key)) parameters[key] = value;
+			else if (entry.bound) {
+				const order = ["Date", "DateTime"].includes(entry.bound.type)
+					? compareTimestamps(timestampValue(value), timestampValue(previous))
+					: compareDecimals(decimalParts(value), decimalParts(previous));
+				if (["gt", "gte"].includes(operator) ? order > 0 : order < 0) parameters[key] = value;
+			} else if (operator === "contains" && previous !== value) {
+				throw new Error(`Session.Unfilterable: ${predicate.field} needs two substring filters`);
+			} else requirements.push([key, value]);
 		}
 		for (const [key, required] of requirements) {
 			const actual = Object.hasOwn(parameters, key) ? parameters[key] : required;
@@ -605,11 +609,10 @@ export class ViewOperator {
 			} else if (actual !== required) empty = true;
 			else parameters[key] = required;
 		}
-		const sort = query.sort ?? [];
-		if (!Array.isArray(sort) || sort.length > 1) throw new Error(`Session.Unsortable: ${view} sorts by one field`);
+		const { sort = [] } = query, orders = [];
+		if (!Array.isArray(sort) || !table.multipleSort && sort.length > 1) throw new Error(`Session.Unsortable: ${view} sorts by one field`);
 		if (!sort.length && table.sortDefault !== undefined) {
-			parameters[table.sort] = table.sortDefault;
-			if (table.direction) parameters[table.direction] = this.reads[table.read].list.parameters[table.direction][table.sortDefaultDirection ?? "asc"];
+			orders.push([table.sortDefault, table.sortDefaultDirection ?? "asc"]);
 		}
 		for (const item of sort) {
 			if (!item || typeof item !== "object" || Object.hasOwn(item, "field") === Object.hasOwn(item, "source"))
@@ -618,8 +621,15 @@ export class ViewOperator {
 			const attr = source ? item.source : item.field, { direction = "asc" } = item;
 			const spelling = typeof attr === "string" && Object.hasOwn(names, attr) ? names[attr] : undefined;
 			if (spelling === undefined || !["asc", "desc"].includes(direction) || (direction === "desc" && !table.direction)) throw new Error(`Session.Unsortable: ${view} cannot sort by ${JSON.stringify(item)}`);
-			parameters[table.sort] = spelling;
-			if (table.direction) parameters[table.direction] = this.reads[table.read].list.parameters[table.direction][direction];
+			orders.push([spelling, direction]);
+		}
+		if (orders.length) {
+			parameters[table.sort] = table.multipleSort ? orders.map(([name]) => name) : orders[0][0];
+			if (table.direction) {
+				const directions = this.reads[table.read].list.parameters[table.direction];
+				const values = orders.map(([, direction]) => directions[direction]);
+				parameters[table.direction] = table.multipleSort ? values : values[0];
+			}
 		}
 		// NOTE: A page is no larger than the view's limit hint nor than the system's list answers (spec-09 "List reads").
 		const page = query.page ?? {}, limit = Math.min(rooted.max ?? 100, table.page?.max ?? rooted.max ?? 100);
@@ -684,7 +694,10 @@ export class ViewOperator {
 	/** A read's input values: the seed, or what its `providers` (earlier waves) discovered, in order, each once. */
 	readValues(name, providers, param, seed, outputs) {
 		if (this.reads[name].input.key === param.key && !providers.length) return [seed[param.name]];
-		return [...new Set(providers.flatMap(provider => (outputs.get(provider) ?? []).flatMap(output => output.status === "ok" ? output.discovered : [])))];
+		return [...new Set(providers.flatMap(provider => {
+			const related = this.reads[provider].list && this.reads[name].input.key !== param.key;
+			return (outputs.get(provider) ?? []).flatMap(output => output.status !== "ok" ? [] : related ? output.related : output.discovered);
+		}))];
 	}
 
 	/** The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once. */
@@ -707,10 +720,8 @@ export class ViewOperator {
 	/** The document of a read from its effect's result: a request's response, checked by the host's `check`. */
 	readDocument(name, value, effect, result) {
 		if (effect[0] === "DocumentFetch") return result;
-		const read = this.reads[name], request = effect[0] === "KeyQuery" ? effect[1].request : effect[1], source = requestSource(read, request, value);
-		if (typeof this.access?.check !== "function") return { document: result.data, source, emptyTypes: [], emptyInputs: [] };
-		// Reads sharing a request share its response; each checks a copy of its own.
-		return documentData(this.access.check(name, value, { request, status: result.status, data: structuredClone(result.data), source }));
+		const request = effect[0] === "KeyQuery" ? effect[1].request : effect[1];
+		return checkedDocument(this.reads[name], name, value, request, result, this.access);
 	}
 
 	/** Without a host `discover`: the provided key's values on the bound instances of its type, in claim order. */
@@ -725,6 +736,21 @@ export class ViewOperator {
 		return [...new Set(found)];
 	}
 
+	/** Discover related keys only for the selected rows of a locally paged response. */
+	relatedKeys(state, read, rows, local) {
+		if (!rows.length) return [];
+		if (typeof this.access?.discover === "function")
+			return [...new Set(local ? this.access.discover(state, read.provides, rows) : this.access.discover(state, read.provides))];
+		if (local) {
+			const builtin = this.keyTypes[read.input.key].builtin;
+			const roots = new Set(state.claims.filter(c => c.p === read.input.attr && !c.conflict
+				&& this.sourceModel.isA(state.instances[c.s].type, read.input.path) && rows.includes(keyValue(c.v, builtin))).map(c => c.s));
+			const linked = new Set(state.claims.flatMap(c => roots.has(c.s) && !c.conflict ? referenceHandles(c.v) : []));
+			state = { ...state, claims: state.claims.filter(c => linked.has(c.s)) };
+		}
+		return this.discoverKeys(state, read.provides);
+	}
+
 	/** One read after its effect: the document, its bindings and discovered keys. A failure makes it unavailable, with a reason. */
 	*readProcess(env, name, value, item, sent) {
 		const read = this.reads[name], gaps = [], logs = [];
@@ -732,7 +758,7 @@ export class ViewOperator {
 		if (item.empty) sent = { status: "ok", result: { empty: true } };
 		if (sent.status !== "ok") return { status: "unavailable", gaps: [], reason: sent.reason, failure: sent.failure };
 		// NOTE: An include no key matched: the host read nothing, and the page has no rows.
-		if (read.list && sent.result?.empty) return { status: "ok", logs: [], gaps: [], discovered: [], emptyTypes: [], emptyInputs: [], total: 0 };
+		if (read.list && sent.result?.empty) return { status: "ok", logs: [], gaps: [], discovered: [], related: [], emptyTypes: [], emptyInputs: [], total: 0 };
 		try {
 			const response = this.readDocument(name, value, item.effect, sent.result);
 			for (const key of read.bindings) {
@@ -741,18 +767,23 @@ export class ViewOperator {
 				gaps.push(...bound.gaps.map(gap => ({ step: name, target: gap.target, reason: gap.reason, src: gap.src ?? null, location: gap.location ?? null, handle: gap.handle ?? null, origin: gap.origin ?? null })));
 			}
 			const state = sourceState(this.sourceModel, logs);
-			let discovered, total;
+			let discovered, total, related;
 			if (read.list) {
 				// NOTE: A list read's rows are the keys on the instances its bindings state, in their order (spec-09).
 				discovered = this.discoverKeys(state, read.input);
 				if (read.list.total) total = responseValue(sent.result.data, read.list.total);
-				if (!Object.values(read.list.parameters).some(item => item.kind === "page")) {
+				const local = !Object.values(read.list.parameters).some(item => item.kind === "page");
+				if (local) {
 					// NOTE: A list read without page parameters is read whole; the session keeps the page asked for.
 					discovered = discovered.slice((value.page.number - 1) * value.page.size).slice(0, value.page.size);
 				}
+				if (read.provides) {
+					related = this.relatedKeys(state, read, discovered, local);
+					for (const key of related) this.checkValue(read.provides, key);
+				}
 			} else discovered = typeof this.access?.discover === "function" ? [...this.access.discover(state, read.provides ?? null)] : this.discoverKeys(state, read.provides);
-			for (const key of read.provides || read.list ? discovered : []) this.checkValue(read.provides ?? read.input, key);
-			return { status: "ok", logs, gaps, discovered, emptyTypes: response.emptyTypes, emptyInputs: response.emptyInputs,
+			for (const key of read.provides || read.list ? discovered : []) this.checkValue(read.list ? read.input : read.provides, key);
+			return { status: "ok", logs, gaps, discovered, related, emptyTypes: response.emptyTypes, emptyInputs: response.emptyInputs,
 				...(Number.isInteger(total) ? { total } : {}) };
 		} catch (error) {
 			if (error instanceof Failure && error.kind === Failure.Defect) throw error;

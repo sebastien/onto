@@ -35,13 +35,15 @@ export function storeClient({ base, fetch = globalThis.fetch, init = {} } = {}) 
 	return {
 		/** Merge a confirmed partition (`{requestId, absorbed, confirmed: true}`) into `partition`. */
 		merge: (partition, body) => call("POST", partitionPath(partition, "merge"), body),
-		/** Append a batch (`{requestId, observations, expect?, links?}`) to a partition. */
+		/** Destroy one partition generation (`{generation, reason}`). */
+		purge: (partition, body) => call("POST", partitionPath(partition, "purge"), body),
+		/** Append a batch (`{requestId, observations, expect?, links?, generation?}`) to a partition. */
 		append: (partition, body) => call("POST", partitionPath(partition, "statements"), body),
 		/** The reconciled state of a selection of a partition (`{select?, include?, asOf?}`). */
 		state: (partition, body = {}) => call("POST", partitionPath(partition, "state"), body),
 		/** The statements and records after `after`, a page at most `limit` long. */
-		log: (partition, { after = 0, limit = null } = {}) =>
-			call("GET", partitionPath(partition, "log") + `?after=${after}` + (limit === null ? "" : `&limit=${limit}`)),
+		log: (partition, { after = 0, limit = null, generation = null } = {}) =>
+			call("GET", partitionPath(partition, "log") + `?after=${after}` + (limit === null ? "" : `&limit=${limit}`) + (generation === null ? "" : `&generation=${generation}`)),
 		/** Selections of several partitions (`{reads: [{partition, select?, ...}]}`), each answered on its own. */
 		stateMany: body => call("POST", `${root}/v1/state`, body),
 		/** A server's read of the scope's change feed after a cursor (`{after, epoch, limit}`). */

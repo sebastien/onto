@@ -259,7 +259,7 @@ export class SessionViewOperator extends ViewOperator {
 				return;
 			}
 			outcome(step.step, { handles: new Set([anchor]), status: "ok", emptyTypes: [] });
-			result.calls.push({ ...call, status: "ok", head: answer.head });
+			result.calls.push({ ...call, status: "ok", head: answer.head, generation: answer.generation ?? 1 });
 			const data = answer.observations;
 			for (const [handle, item] of Object.entries(data.instances)) if (!Object.hasOwn(instances, handle)) instances[handle] = { type: item.type };
 			for (const given of data.claims) {
@@ -470,6 +470,8 @@ export class Session {
 		for (const [partition, indexes] of groups) {
 			const subjects = [...new Set(indexes.map(index => operator.subjectOf(statements[index])))];
 			const body = this.batch(indexes.map(index => statements[index]), types, Session.homeLinks(subjects, via));
+			const read = this.report?.calls.find(call => call.partition === partition && call.generation !== undefined);
+			if (read) body.generation = read.generation;
 			let outcome;
 			try {
 				outcome = await this.append(partition, body);

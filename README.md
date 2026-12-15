@@ -94,3 +94,6 @@ reversed: @map 'AssetClassFromCode' is not exact and one-to-one
 
 `onto help` lists every command; [spec-07](docs/specs/spec-07-cli.md)
 describes them.
+
+For help designing a model, see the [modeling guidelines](docs/ref/modeling/README.md)
+and [review checklist](docs/ref/modeling/checklist.md).

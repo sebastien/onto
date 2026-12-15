@@ -29,7 +29,7 @@ from ...expressions import Expression
 from ...functions.runtime import arithmetic, numeric
 from ...mapping.model import Mapping, MappingLine, MappingScope
 from ...mapping.operations import acceptedTypes, correspondenceScopes, correspondenceTarget, namedCorrespondenceScope
-from ...observations.model import Observations, activeHandles, canonicalNumber, observationStatus, timestampValue
+from ...observations.model import Observations, activeHandles, canonicalNumber, observationStatus, referenceHandles, timestampValue
 from ...observations.operations import mergeObservationLogs, observationsFromJson, observationsToJson, reconcileObservations, sourceToken
 from ...observations.rooted import Evidence, Witness, conflicted, inContext, roleValidity
 from ...ontology.model import Decl, Model, ResolvedType, ViewInput, ViewLine, ViewPopulation, isSetValued, isSymmetric, unkeyed
@@ -247,6 +247,58 @@ def responseValue(data: object, path: str) -> object:
 	return data
 
 
+def checkDeclaration(read):
+	"""Validate the response checks before exporting a catalogue."""
+	checks = read.checks
+	def path(value):
+		return isinstance(value, str) and all(value.split("."))
+	if read.request is None or not isinstance(checks, dict) or set(checks) - {"id", "deleted", "collections"}:
+		raise ValueError("expected response checks on a request")
+	if "id" in checks and isinstance(read, ListRead):
+		raise ValueError("a list query has no requested record id")
+	collections = checks.get("collections", {})
+	if not isinstance(collections, dict) or not all(map(path, collections)):
+		raise ValueError("collections must map response paths to checks")
+	for rule in collections.values():
+		if not isinstance(rule, dict) or set(rule) - {"deleted", "emptyInputs", "emptyTypes"}:
+			raise ValueError("invalid collection checks")
+		for key in ("emptyInputs", "emptyTypes"):
+			if key in rule and (not isinstance(rule[key], list) or not all(map(path, rule[key]))):
+				raise ValueError(f"{key} must list names")
+	if "id" in checks and not path(checks["id"]) or any("deleted" in rule and not path(rule["deleted"]) for rule in (checks, *collections.values())):
+		raise ValueError("id and deleted must name response paths")
+
+
+def checkedResponse(data, value, checks):
+	"""Apply declared checks to a private response copy before the host sees it."""
+	def deleted(record, rule):
+		flag = responseValue(record, rule["deleted"]) if "deleted" in rule else None
+		if not isinstance(record, dict) or flag is not None and not isinstance(flag, bool):
+			raise ViewReadError("Expected a record with an optional boolean deletion flag")
+		return flag
+
+	if "id" in checks:
+		actual = responseValue(data, checks["id"])
+		if isinstance(actual, bool) or actual != value:
+			error = ViewReadError("Response id does not match the requested key")
+			error.reason = "IdentityMismatch"
+			raise error
+	if deleted(data, checks):
+		error = ViewReadError("The requested record was deleted")
+		error.reason = "Deleted"
+		raise error
+	empty = {"emptyTypes": [], "emptyInputs": []}
+	for path, rule in checks.get("collections", {}).items():
+		rows = responseValue(data, path)
+		if not isinstance(rows, list):
+			raise ViewReadError(f"Expected a collection at {path}")
+		rows[:] = [row for row in rows if not deleted(row, rule)]
+		if not rows:
+			for key in empty:
+				empty[key].extend(rule.get(key, []))
+	return empty
+
+
 def readWaves(steps: list[str], providers: dict[str, list[str]]) -> dict[str, int]:
 	"""Each planned read's wave: 0 without a provider, one more than its last provider's otherwise."""
 	waves = {}
@@ -320,6 +372,8 @@ class HexaViewOperator:
 				raise ValueError(f"{step}: a read without a request template needs the host's fetch")
 			try:
 				self.rowValues[step] = readSelection(self.sourceModel, read.selects or {})
+				if read.checks is not None:
+					checkDeclaration(read)
 			except ValueError as error:
 				raise ValueError(f"{step}: {error}") from None
 		compiler = MappingCompiler(self.source, self.target, mapping, mapper.referential, mapper.libraries, mapper.implementations, mapper.ontologies)
@@ -374,6 +428,8 @@ class HexaViewOperator:
 		for parameter, item in read.parameters.items():
 			if isinstance(item, ListSort):
 				table["sort"] = parameter
+				if item.multiple:
+					table["multipleSort"] = True
 				if item.default is not None:
 					table["sortDefault"] = item.spellings[item.default]
 					if item.defaultDirection != "asc":
@@ -616,8 +672,6 @@ class HexaViewOperator:
 				raise ValueError(f"Session.Unfilterable: {view} cannot filter {field} by {operator}")
 			requirements.extend(entry.get("requires", {}).items())
 			parameter = entry["parameter"]
-			if parameter in parameters:
-				raise ValueError(f"Session.Unfilterable: {field} fills the same parameter more than once")
 			if "bound" in entry:
 				try:
 					value = reverseBound(value, entry["bound"])
@@ -635,7 +689,16 @@ class HexaViewOperator:
 				listed = operator == "in" or any(isinstance(entry["values"][item], list) for item in items)
 				sources = [source for item in items for source in (entry["values"][item] if isinstance(entry["values"][item], list) else [entry["values"][item]])]
 				value = list(dict.fromkeys(sources)) if listed else sources[0]
-			parameters[parameter] = value
+			if parameter not in parameters:
+				parameters[parameter] = value
+			elif "bound" in entry:
+				key = timestampValue if entry["bound"]["type"] in ("Date", "DateTime") else Decimal
+				tighter = max if operator in ("gt", "gte") else min
+				parameters[parameter] = tighter(parameters[parameter], value, key=key)
+			elif operator == "contains" and parameters[parameter] != value:
+				raise ValueError(f"Session.Unfilterable: {field} needs two substring filters")
+			else:
+				requirements.append((parameter, value))
 		for key, required in requirements:
 			actual = parameters.get(key, required)
 			if isinstance(required, list):
@@ -647,13 +710,13 @@ class HexaViewOperator:
 				empty = True
 			else:
 				parameters[key] = required
-		sort = query.get("sort") or []
-		if not isinstance(sort, list) or len(sort) > 1:
+		sort = query.get("sort", [])
+		multiple = table.get("multipleSort", False)
+		if not isinstance(sort, list) or not multiple and len(sort) > 1:
 			raise ValueError(f"Session.Unsortable: {view} sorts by one field")
+		orders = []
 		if not sort and "sortDefault" in table:
-			parameters[table["sort"]] = table["sortDefault"]
-			if "direction" in table:
-				parameters[table["direction"]] = getattr(self.reads[table["read"]].parameters[table["direction"]], table.get("sortDefaultDirection", "asc"))
+			orders.append((table["sortDefault"], table.get("sortDefaultDirection", "asc")))
 		for item in sort:
 			if not isinstance(item, dict) or ("field" in item) == ("source" in item):
 				raise ValueError(f"Session.Unsortable: {view} cannot sort by {item!r}")
@@ -663,9 +726,13 @@ class HexaViewOperator:
 			direction = item.get("direction", "asc")
 			if spelling is None or direction not in ("asc", "desc") or direction == "desc" and "direction" not in table:
 				raise ValueError(f"Session.Unsortable: {view} cannot sort by {item!r}")
-			parameters[table["sort"]] = spelling
+			orders.append((spelling, direction))
+		if orders:
+			parameters[table["sort"]] = [name for name, _ in orders] if multiple else orders[0][0]
 			if "direction" in table:
-				parameters[table["direction"]] = getattr(self.reads[table["read"]].parameters[table["direction"]], direction)
+				directions = self.reads[table["read"]].parameters[table["direction"]]
+				values = [getattr(directions, direction) for _, direction in orders]
+				parameters[table["direction"]] = values if multiple else values[0]
 		page = query.get("page") or {}
 		# NOTE: A page is no larger than the view's limit hint nor than the system's list answers (spec-09 "List reads").
 		limit = rooted.max or 100
@@ -1255,7 +1322,13 @@ class HexaViewOperator:
 				for name in names:
 					outputs[name] = []
 				for name, value, item in items:
-					outputs[name].append((yield from operator.readProcess(env, name, value, item, sent.get(item.get("key")))))
+					output = yield from operator.readProcess(env, name, value, item, sent.get(item.get("key")))
+					if "related" in output:
+						limit = operator.views[view].max or 100
+						if len(output["related"]) > limit:
+							output["gaps"].append({"step": name, "reason": "KeyLimit", "limit": limit})
+							del output["related"][limit:]
+					outputs[name].append(output)
 			logs = [log for name in steps for output in outputs[name] if output["status"] == "ok" for log in output["logs"]]
 			mapped = (yield from operator.mapProgram.stages.MappingRead(env, operator.sourceState(logs))) if logs else None
 			return values, outputs, mapped
@@ -1277,7 +1350,7 @@ class HexaViewOperator:
 				if output["status"] == "ok":
 					emptyInputs.update(output["emptyInputs"])
 					if read.provides:
-						receipt["discovered"] = {read.provides.name: output["discovered"]}
+						receipt["discovered"] = {read.provides.name: output.get("related", output["discovered"])}
 				else:
 					result["gaps"].append({"step": name, "input": receipt["input"], "reason": output["reason"], **readDetail(output["failure"])})
 				keys = output.get("discovered", []) if isinstance(read, ListRead) else [value]
@@ -1322,7 +1395,7 @@ class HexaViewOperator:
 		if self.reads[name].key == param.key and not providers:
 			return [seed[param.name]]
 		return list(dict.fromkeys(item for provider in providers for output in outputs.get(provider, ()) if output["status"] == "ok"
-			for item in output["discovered"]))
+			for item in (output["related"] if isinstance(self.reads[provider], ListRead) and self.reads[name].key != param.key else output["discovered"])))
 
 	def readEffect(self, name: str, value: object) -> dict:
 		"""The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once."""
@@ -1346,10 +1419,16 @@ class HexaViewOperator:
 			return result
 		read, request = self.reads[name], effect[1]["request"] if effect[0] == "KeyQuery" else effect[1]
 		source = requestSource(read, request, value)
-		if not callable(check := getattr(self.access, "check", None)):
-			return {"document": result["data"], "source": source, "emptyTypes": [], "emptyInputs": []}
 		# NOTE: Reads sharing a request share its response; each checks a copy of its own.
-		return documentDict(check(name, value, {"request": request, "status": result["status"], "data": deepcopy(result["data"]), "source": source}))
+		check = getattr(self.access, "check", None)
+		data = deepcopy(result["data"]) if read.checks or callable(check) else result["data"]
+		empty = checkedResponse(data, value, read.checks) if read.checks else {"emptyTypes": [], "emptyInputs": []}
+		if not callable(check):
+			return {"document": data, "source": source, **empty}
+		document = documentDict(check(name, value, {"request": request, "status": result["status"], "data": data, "source": source}))
+		for key in empty:
+			document[key].extend(empty[key])
+		return document
 
 	def discoverKeys(self, state: dict, provides: ViewInput | None) -> list:
 		"""Without a host `discover`: the provided key's values on the bound instances of its type, in claim order."""
@@ -1363,6 +1442,20 @@ class HexaViewOperator:
 				found.append(keyValue(claim["v"], builtin))
 		return list(dict.fromkeys(found))
 
+	def relatedKeys(self, state, read, rows, local):
+		"""Discover related keys only for the selected rows of a locally paged response."""
+		if not rows:
+			return []
+		if callable(discover := getattr(self.access, "discover", None)):
+			return list(dict.fromkeys(discover(state, read.provides, rows) if local else discover(state, read.provides)))
+		if local:
+			builtin = self.keyTypes[read.key].builtin
+			roots = {c["s"] for c in state["claims"] if c.get("p") == read.input.attr and not c.get("conflict")
+				and self.sourceModel.isA(state["instances"][c["s"]]["type"], read.rows) and keyValue(c.get("v"), builtin) in rows}
+			linked = {ref for c in state["claims"] if c.get("s") in roots and not c.get("conflict") for ref in referenceHandles(c.get("v"))}
+			state = {**state, "claims": [c for c in state["claims"] if c.get("s") in linked]}
+		return self.discoverKeys(state, read.provides)
+
 	def readProcess(self, env, name: str, value: object, item: dict, sent: dict | None):
 		"""One read after its effect: the document, its bindings and discovered keys. A failure makes it unavailable, with a reason."""
 		read, gaps, logs = self.reads[name], [], []
@@ -1374,7 +1467,7 @@ class HexaViewOperator:
 			return {"status": "unavailable", "gaps": [], "reason": sent["reason"], "failure": sent["failure"]}
 		if isinstance(read, ListRead) and sent["result"].get("empty"):
 			# NOTE: An include no key matched: the host read nothing, and the page has no rows.
-			return {"status": "ok", "logs": [], "gaps": [], "discovered": [], "emptyTypes": [], "emptyInputs": [], "total": 0}
+			return {"status": "ok", "logs": [], "gaps": [], "discovered": [], "related": [], "emptyTypes": [], "emptyInputs": [], "total": 0}
 		try:
 			response = self.readDocument(name, value, item["effect"], sent["result"])
 			for index, binding in enumerate(read.bindings):
@@ -1388,23 +1481,29 @@ class HexaViewOperator:
 			state = self.sourceState(logs)
 			discover = getattr(self.access, "discover", None)
 			total = None
+			extra = {}
 			if isinstance(read, ListRead):
 				# NOTE: A list read's rows are the keys on the instances its bindings state, in their order (spec-09).
 				discovered = self.discoverKeys(state, read.input)
 				total = responseValue(sent["result"].get("data"), read.total) if read.total else None
-				if not any(isinstance(item, ListPage) for item in read.parameters.values()):
+				local = not any(isinstance(item, ListPage) for item in read.parameters.values())
+				if local:
 					# NOTE: A list read without page parameters is read whole; the session keeps the page asked for.
 					page = value["page"]
 					discovered = discovered[(page["number"] - 1) * page["size"]:][:page["size"]]
+				if read.provides:
+					extra["related"] = self.relatedKeys(state, read, discovered, local)
+					for key in extra["related"]:
+						self.checkValue(read.provides, key)
 			else:
 				discovered = list(discover(state, read.provides)) if callable(discover) else self.discoverKeys(state, read.provides)
 			for key in discovered if read.provides or isinstance(read, ListRead) else ():
-				self.checkValue(read.provides or read.input, key)
+				self.checkValue(read.input if isinstance(read, ListRead) else read.provides, key)
 		except (OSError, ValueError, KeyError, IndexError, TypeError, FormatError, Failure) as exc:
 			if isinstance(exc, Failure) and exc.kind is Failure.Defect:
 				raise
 			return {"status": "unavailable", "gaps": gaps, "reason": readReason(exc), "failure": exc}
-		return {"status": "ok", "logs": logs, "gaps": gaps, "discovered": discovered, "emptyTypes": response["emptyTypes"], "emptyInputs": response["emptyInputs"],
+		return {"status": "ok", **extra, "logs": logs, "gaps": gaps, "discovered": discovered, "emptyTypes": response["emptyTypes"], "emptyInputs": response["emptyInputs"],
 			**({"total": total} if isinstance(total, int) and not isinstance(total, bool) else {})}
 
 	def sourceState(self, logs: list) -> dict:

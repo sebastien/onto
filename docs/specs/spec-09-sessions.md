@@ -406,7 +406,11 @@ fields:
   with `and`. A field without a value satisfies no bound.
 - **`search`.** A text the list read's search parameter takes, matched as the
   system matches it, not a predicate on a field.
-- **`sort`.** A list read takes one sort item. Specify exactly one of
+- **`sort`.** A list read takes one sort item unless it declares
+  `ListSort(..., multiple=True)` (`multipleSort` in the query table).
+  Such a read takes ordered arrays of spellings and, when declared,
+  corresponding directions, even for one item or the default. The first
+  field is the primary sort. For each item specify exactly one of
   `field` (a mapped field) or `source` (a source attribute explicitly exposed
   by the read). An explicit sort defaults to `direction: "asc"`. A descending
   sort requires a direction parameter. Reject unsupported sorts with
@@ -527,9 +531,14 @@ are the parameter's source type:
   conversion factor, related source types and populations, the source key
   of a reference, each sortable field's spelling, and the direction and
   page parameters, so that runtimes compile queries alike.
+- **Repeated parameters.** After reversal, intersect explicit `eq` and `in`
+  predicates filling the same parameter, just as for required values.
+  Conflicting equality or existence tests and empty intersections give an
+  empty page without a request. Keep the tighter bound on each side, comparing
+  exact source numbers or instants. Distinct `contains` tests on one parameter
+  cannot be expressed by one substring and fail with `Session.Unfilterable`.
 - **Refusals.** A predicate or sort on a field the view's queries cannot use
-  fails the query, `Session.Unfilterable` or `Session.Unsortable`. Filling
-  the same request parameter with multiple explicit predicates is `Session.Unfilterable`.
+  fails the query, `Session.Unfilterable` or `Session.Unsortable`.
 - **One index.** The store predicates of one query use one index.
 - **Size.** An index answer larger than the keys parameter's limit fails the
   query, `Session.KeySetTooLarge`.
@@ -553,6 +562,17 @@ are the parameter's source type:
 
 - **Seeds.** The list read's rows seed the view. The list read is each row's
   first read, and supplies what its bindings bind.
+- **Related keys.** A `ListRead` may additionally declare `provides` (a
+  scalar `ViewInput` of another source type) and `via` as in spec-06. When
+  the view follows that link the list takes precedence over providers
+  keyed by individual rows. Keep row keys separate from discovered keys.
+  Read each distinct related key once, in discovery order, up to the view's
+  `max` (default 100); report `KeyLimit` for truncation.
+  For locally paged responses discover keys only on instances referenced
+  directly by the selected source rows. A host can supply
+  `discover(boundState, provides, rowKeys)` instead, using the page's keys
+  to associate unlinked records. A required read without keys reports
+  `MissingInput` unless its input is known empty.
 - **The rest.** The remaining obligations are planned as for page views, for
   all rows of a page at once: one store read of every row's partition, and
   system reads per row, deduplicated. The view's `max` bounds how many rows a
@@ -562,6 +582,10 @@ are the parameter's source type:
   list read gives it; and the next page, while more rows remain.
 - **Query as seed.** A list view's seed is its parameter's name with the query
   as its value, as `{"groupIds": {"page": {"number": 2}}}`.
+
+Successful store read receipts include the partition generation. A session
+uses the generation it read when submitting changes, so an old view cannot
+write to a recreated partition even when its slot versions match.
 
 ## Limits and pages
 

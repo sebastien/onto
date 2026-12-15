@@ -6,7 +6,8 @@ description: Review an onto ontology against the modeling rules. Use when asked 
 # Reviewing an onto model
 
 Find where a model departs from the modeling rules and say what to do about it.
-The rules are in [rules/](rules/), numbered 1.1 to 9.6; syntax is in
+Use the shared [modeling guidelines](rules/README.md), rules 1.1 to 9.6,
+and [review checklist](rules/checklist.md). Syntax is in
 [references/onto-cheatsheet.md](references/onto-cheatsheet.md). A review reports;
 it does not edit the model unless asked.
 

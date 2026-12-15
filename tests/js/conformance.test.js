@@ -56,7 +56,7 @@ function access(calls) {
 		rootHandle: (input, value, target) => answer("rootHandle", [input.key, value, target]),
 		rootValue: (input, handle) => answer("rootValue", [input.key, handle]),
 		describe: (step, value) => answer("describe", [step, value]),
-		discover: (state, provides) => answer("discover", [provides?.key ?? null, digest(state)]),
+		discover: (state, provides, ...page) => answer("discover", [provides?.key ?? null, digest(state), ...page]),
 		check: (step, value, response) => answer("check", [step, value, digest(response)]),
 	};
 	return { ...Object.fromEntries(Object.keys(calls).map(name => [name, hooks[name]])), fetch: async () => { throw new Error("a replayed retrieval read from the host"); } };
@@ -219,7 +219,7 @@ async function replayStore(item) {
 	for (const [index, call] of item.calls.entries()) {
 		grants = [...call.grants];
 		clocks = [...call.clocks];
-		const args = call.method === "log" ? [call.args[0], call.args[1] ?? call.kwargs.after ?? 0, call.args[2] ?? call.kwargs.limit ?? null]
+		const args = call.method === "log" ? [call.args[0], call.args[1] ?? call.kwargs.after ?? 0, call.args[2] ?? call.kwargs.limit ?? null, call.args[3] ?? call.kwargs.generation ?? null]
 			: call.method === "changes" ? [call.args[0] ?? call.kwargs.after ?? 0, call.args[1] ?? call.kwargs.epoch ?? null, call.args[2] ?? call.kwargs.limit ?? null]
 			: [...call.args, ...Object.values(call.kwargs)];
 		let answer, failure;

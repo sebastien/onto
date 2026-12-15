@@ -92,7 +92,8 @@ Stop and restructure when you are about to write any of these.
 
 ## Rules
 
-Each file gives the rule, a DON'T and a DO in onto. Load the one you need.
+Use the shared [modeling guidelines](rules/README.md) and
+[review checklist](rules/checklist.md). Load the topic you need.
 
 | File | Rules |
 | --- | --- |

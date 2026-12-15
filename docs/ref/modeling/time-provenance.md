@@ -176,6 +176,11 @@ Treatment of Income {ctx=Assessment}
 Who said it, when, how reliably and from which document applies to every value.
 Observations carry it (`src`, `at`, `by`, `conf`); the ontology does not.
 
+Keep a business judgement explicit when it changes how the fact is used.
+For example, a lender may treat a benchmark expense differently from a
+documented expense even when the same adviser supplied both in the same
+observation. Model that distinction in the assessment (6.1).
+
 DON'T
 
 ```onto
