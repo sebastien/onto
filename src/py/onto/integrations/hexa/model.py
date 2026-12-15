@@ -135,6 +135,9 @@ class MappingReport(BindingReport):
 
 	mixed: list[dict[str, Any]] = field(default_factory=list)
 	correspondence: dict[str, str] = field(default_factory=dict)
+	identityConflicts: list[dict] = field(default_factory=list)
+	implicitCounts: dict[str, int] = field(default_factory=dict)
+	implicitWarnings: list[dict] = field(default_factory=list)
 
 
 @dataclass(slots=True)

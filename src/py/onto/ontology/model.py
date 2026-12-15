@@ -57,6 +57,7 @@ ANNOTATION_PLACES: dict[str, set[str] | None] = {
 	"history": {"attribute"},
 	"one": {"attribute"},
 	"deps": {"derived"},
+	"single": {"map"},
 	"rule": {"derived", "map"},
 	"src": None,
 	"check": None,
@@ -248,7 +249,9 @@ class MapLine:
 
 
 def isSetValued(decl: "Decl") -> bool:
-	"""A map that excludes a value, or gives a value several counterparts, gives a set (spec-01 Maps)."""
+	"""Explicit single maps return an optional scalar even with exclusions (spec-01 Maps)."""
+	if annotation(decl.ann, "single") is True:
+		return False
 	froms = [line.fromValue for line in decl.mapLines]
 	return any(line.toValue is None for line in decl.mapLines) or len(set(froms)) != len(froms)
 

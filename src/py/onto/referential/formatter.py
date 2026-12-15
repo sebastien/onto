@@ -39,7 +39,7 @@ def printReferential(ref: Referential) -> str:
 		if policy.minted:
 			parts.append("minted")
 		if policy.keys:
-			parts.append("key=" + ",".join(policy.keys))
+			parts.append("key=" + ("+" if policy.composite else ",").join(policy.keys))
 		if policy.fromNamespace is not None:
 			parts.append("from=" + policy.fromNamespace)
 		if policy.implicit is not None:
@@ -54,7 +54,7 @@ def referentialToJson(ref: Referential) -> dict[str, Any]:
 	for policy in sorted(ref.policies, key=policyKey):
 		item: dict[str, Any] = {"type": policy.type}
 		if policy.keys:
-			item["keys"] = policy.keys
+			item["parts" if policy.composite else "keys"] = policy.keys
 		if policy.minted:
 			item["minted"] = True
 		for key, value in (("from", policy.fromNamespace), ("implicit", policy.implicit), ("doc", policy.doc)):

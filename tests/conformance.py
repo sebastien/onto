@@ -182,6 +182,37 @@ def install() -> None:
 	from onto.integrations.hexa import HexaBindingOperator, HexaMappingOperator, HexaViewOperator
 	from onto.integrations.hexa.bundle import bindingProgramJson, mappingProgramJson, modelJson, viewBundle
 
+	from onto.integrations.hexa import OperationCatalogue
+	from onto.integrations.hexa.bundle import operationBundle
+	from inspect import isawaitable
+
+	originalSourceChange = OperationCatalogue.changeSource
+
+	async def recordChange(self, change, *, operations, dryRun=False):
+		case = {"kind": "source-change", "test": CURRENT["test"], "change": change, "dryRun": dryRun,
+			"bundle": store(operationBundle(self)), "requests": []}
+		CASES.append(case)
+
+		async def send(request, context):
+			entry = {"request": request}
+			case["requests"].append(entry)
+			try:
+				answer = operations["RequestSend"](request, context)
+				entry["answer"] = await answer if isawaitable(answer) else answer
+				return entry["answer"]
+			except Exception as error:
+				entry["failure"] = errorJson(error)
+				raise
+
+		try:
+			case["output"] = await originalSourceChange(self, change, operations=operations | {"RequestSend": send}, dryRun=dryRun)
+			return case["output"]
+		except ValueError as error:
+			case["error"] = errorJson(error)
+			raise
+
+	OperationCatalogue.changeSource = recordChange
+
 	def model(ontology):
 		return exported(ontology, lambda: modelJson(Model(ontology)))
 
@@ -190,7 +221,14 @@ def install() -> None:
 		if entry is None or entry[0] is not stage:
 			return await ORIGINAL_RUN(env, stage, *inputs)
 		_, kind, operator, program, libraries = entry
-		clock = []
+		clock, identities = [], []
+		if isinstance(env, dict) and callable(env.get("IdentityResolve")):
+			resolve = env["IdentityResolve"]
+			def recordedIdentity(request, context):
+				answer = resolve(request, context)
+				identities.append([request, answer])
+				return answer
+			env = {**env, "IdentityResolve": recordedIdentity}
 		if isinstance(env, dict) and callable(env.get("ClockRead")):
 			read = env["ClockRead"]
 			env = {**env, "ClockRead": lambda context: clock.append(read(context)) or clock[-1]}
@@ -202,7 +240,7 @@ def install() -> None:
 		value = inputs[0] if inputs else None
 		policy = env.get("policy") if isinstance(env, dict) else None
 		replay = env.get("replay") if isinstance(env, dict) else None
-		case = {"kind": kind, "test": CURRENT["test"], "operator": operator, "clock": clock, "formats": getattr(program, "formats", None) is not None,
+		case = {"kind": kind, "test": CURRENT["test"], "operator": operator, "clock": clock, "identities": identities, "formats": getattr(program, "formats", None) is not None,
 			**({"replay": replay} if replay is not None else {}),
 			"input": store(observationsToJson(value) if isinstance(value, Observations) else value),
 			**({"policy": policy} if isinstance(policy, dict) and all(isinstance(item, int) for item in policy.values()) else {})}
@@ -250,8 +288,8 @@ def install() -> None:
 	originalView = HexaViewOperator.__init__
 	originalPlan, originalReport, originalRetrieve = HexaViewOperator.plan, HexaViewOperator.report, HexaViewOperator.retrieve
 
-	def viewInit(self, mapper, mapping, reads, access, operations=None, lists=None):
-		originalView(self, mapper, mapping, reads, RecordingAccess(access) if access is not None else None, operations, lists)
+	def viewInit(self, mapper, mapping, reads, access, operations=None, lists=None, writes=None):
+		originalView(self, mapper, mapping, reads, RecordingAccess(access) if access is not None else None, operations, lists, writes)
 
 	async def recordView(self, method: str, view, seed, fields, now, call, journal=None, policy=None):
 		item = exported(self, lambda: viewBundle(self))
@@ -396,7 +434,7 @@ def install() -> None:
 		return method
 
 	ObservationStore.__init__ = storeInit
-	for name in ("append", "state", "log", "stateMany", "changes", "indexQuery"):
+	for name in ("append", "merge", "state", "log", "stateMany", "changes", "indexQuery"):
 		setattr(ObservationStore, name, recordedCall(name))
 
 	# NOTE: Sessions (spec-09): an operator's plans and reports, and each session's opens and changes in order, with the

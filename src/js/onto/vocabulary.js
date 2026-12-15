@@ -62,8 +62,9 @@ export function textOf(value) {
 /** Return a single complete outcome's value or a deduplicated set of outcomes; any reported failure is a gap. */
 export function resultValue(results, reason) {
 	if (results.some(item => item.reason)) throw new Gap(reason);
+	if (results.length === 1 && results[0].excluded) return ABSENT_VALUE;
 	if (results.length === 1 && !results[0].partial) return results[0].value;
-	const members = uniqueByJson(results.map(item => item.value));
+	const members = uniqueByJson(results.filter(item => !item.excluded).map(item => item.value));
 	return { set: members, ...(results.some(item => item.partial) ? { partial: true } : {}) };
 }
 

@@ -288,6 +288,8 @@ class FunctionEvaluator:
 				result = self.typedValue(result, function.result)
 			elif mapping is not None:
 				result = self.mapValue(name, mapping, args[0])
+				if result is None:
+					return FunctionResult(partial=partial, excluded=True)
 			else:
 				result = builtin(name, args)
 			return FunctionResult(deepcopy(result), partial=partial)
@@ -305,6 +307,8 @@ class FunctionEvaluator:
 			arg = self.typedValue(member, SignatureType(path=mapping.mapFrom))
 			lines = [line for line in mapping.mapLines if line.fromValue == arg]
 			values = [line.toValue for line in lines if line.toValue is not None]
+			if not setValued and len(lines) == 1 and not values:
+				return None
 			if not lines or not setValued and len(values) != 1:
 				raise ValueError("Missing or ambiguous value map entry")
 			found += values

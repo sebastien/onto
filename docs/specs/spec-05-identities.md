@@ -82,6 +82,7 @@ files. The registry is tab-separated text, one entry per line, LF line endings.
 @referential <Namespace> {key=value ...}
 @use <Namespace> as <Alias>
 <Type> key=<Attr>[,<Attr> ...] [from=<Namespace>] [implicit=<age>] [-- doc]
+<Type> key=<Attr>+<Attr>[+<Attr> ...] [from=<Namespace>] [implicit=<age>] [-- doc]
 <Type> minted [key=<Attr>[,<Attr> ...]] [implicit=<age>] [-- doc]
 <Type> implicit=<age> [-- doc]
 ```
@@ -93,6 +94,7 @@ files, as an ontology does; a type with two policies is an error.
 | Policy | Canonical handle | Registry entries |
 | --- | --- | --- |
 | `key=A` | Derived from the value of `A` | None |
+| `key=A+B` | Derived jointly from both attributes in declaration order | None |
 | `key=A,B` | Derived from `A`; `B` is an alternate key | Each `B` value seen with an `A` value |
 | `key=A from=Ns` | Derived from `A` when the input comes from `Ns`; source-qualified otherwise | None |
 | `minted` | Generated when first seen, never changed | Each source record it was generated for |
@@ -110,6 +112,29 @@ files, as an ontology does; a type with two policies is an error.
   its specialisations.
 - A specialisation shares its base's identity (spec-01); its policy is the base's.
   A policy on a specialisation of a type that already has one is an error.
+
+### Composite keys
+
+`key=A+B` declares one primary key with two or more distinct, single-valued
+`{key}` attributes. The declaration may restrict the source with `from`.
+Do not mix `+` with alternate keys or `minted`. Each mapping scope deriving
+this identity must assign every part. A missing, empty, null or unknown value in a
+record leaves that record source-qualified. Never derive from a subset.
+
+A part is text, an integer, a number, a vocabulary value or a reference.
+Use the resolved builtin name, `vocab:<type path>` or `ref:<type path>` as
+its tag. Use the canonical scalar spelling or the referenced target's
+canonical handle as its value. A reference without a resolved identity
+leaves the owner source-qualified. Resolve dependencies before dependants.
+A cycle of key dependencies is a policy error.
+
+For each part encode the tag and value separately with the handle encoding
+below, joining them with a colon. Join the pairs with `+`, prefix `!` and
+encode the whole key as usual. Thus `key=Country+Number` for text values
+NZ and 42 gives `Company__21Text_3ANZ_2BText_3A42`. Embedded separators
+and slashes are data and cannot change part boundaries or create a
+source-qualified key. No normalisation of text or removal of leading zeros
+is implied.
 
 ## Handles
 
@@ -234,6 +259,13 @@ by the four columns.
 | `alias` | A handle | The handle is a member of the canonical handle's group |
 | `key:<Attr>` | A key value, in its observations encoding | The alternate key value identifies the canonical handle |
 
+- A registry snapshot is a flat index. Accept rows in any order, emit them
+  sorted, and collapse identical rows. Reject missing columns, empty fields,
+  undeclared alternate keys, self-links and aliases that are themselves
+  canonical in that snapshot. Each (type, kind, value) identifies one
+  canonical handle. Conflicting registrations fail snapshot loading before
+  any entry becomes available. Resolve conflicts in the log before export.
+- Reading a snapshot never allocates an identity or infers a counter.
 - Derived handles need no entries: their key gives them back. Minted handles
   always have at least one `alias` (the record they were minted for).
 - Each `alias` entry indexes a link `canonical = alias`, emitted with
@@ -293,7 +325,9 @@ excepted).
 }
 ```
 
-- A `key` policy has a non-empty `keys`; a `minted` policy has `"minted": true`
+- Composite policies use `"parts": ["Country", "Number"]` in declaration
+  order instead of `keys`. An older reader must not mistake parts for aliases.
+- A scalar or alternate `key` policy has a non-empty `keys`; a `minted` policy has `"minted": true`
   and optional `keys`; a line with neither has only `implicit`. Absent optional
   members are omitted, never `null`.
 - Identity links use the spec-02 JSON claim forms `"same"` and `"distinct"`.

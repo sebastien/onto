@@ -24,7 +24,7 @@ from ...text import isToken
 from .compiler import LineInfo
 from .model import ScopeProgram
 from .stages import ClaimsBuilder, cleanValue, namedStage
-from .vocabulary import MappingCodes, conditionHolds, handleOf, isAbsent, isPresent, reasonCode, textOf
+from .vocabulary import MappingCodes, conditionHolds, encodeKey, handleOf, keyText, isAbsent, isPresent, reasonCode, textOf
 
 # -----------------------------------------------------------------------------
 #
@@ -56,6 +56,9 @@ class MappingScopePlan:
 	update: bool = False
 	targetInputs: list[list[str]] = field(default_factory=list)
 	sourceRefs: dict[str, tuple[str, list[str]]] = field(default_factory=dict)  # `@ref<n>` -> (source type, key segments)
+	keyParts: list[str] = field(default_factory=list)
+	keyRank: int = 0
+	registry: dict | None = None
 	scopeName: str | None = None  # the scope line's `{name=N}`, which `{name=N}` references translate through
 
 	def activeLines(self, occurrence: dict) -> list[LineInfo]:
@@ -703,6 +706,19 @@ def implicitReferences(state: dict, model: Model, plans: list[MappingScopePlan])
 	return {**state, "instances": instances}
 
 
+def compositeHandle(plan: MappingScopePlan, record: dict, identities: dict) -> str | None:
+	"""Derive only from a complete tuple. A fallback handle never identifies a provider."""
+	parts = []
+	for index, tag in enumerate(plan.keyParts):
+		value = record.get(f"part{index}")
+		if tag.startswith("ref:"):
+			value = identities.get((value.get("ref"), tag[4:])) if isinstance(value, dict) else None
+		if not isPresent(value):
+			return None
+		parts.append(f"{encodeKey(tag)}:{encodeKey(keyText(value))}")
+	return handleOf(plan.target, "!" + "+".join(parts))
+
+
 def mappingStages(program: AnyValue, plans: list[MappingScopePlan], mode: str) -> dict[str, AnyValue]:
 	"""The stages of a mapping program, ending with `MappingRead`."""
 	members: dict[str, AnyValue] = {}
@@ -734,7 +750,9 @@ def mappingStages(program: AnyValue, plans: list[MappingScopePlan], mode: str) -
 		unresolved: list[dict] = []
 		selected: dict[str, set[str]] = {}  # source handle -> target types an identity scope's `when` selects it for
 		present: set[str] = set()  # locations of instances with an existence claim
-		for plan in sorted(plans, key=lambda item: item.update):
+		identities = {}
+		links, conflicts = [], []
+		for plan in sorted(plans, key=lambda item: (item.update, item.keyRank)):
 			if plan.update:
 				unfolder = Unfolder(index, correspondence, targets, scopeTargets, named=named)
 			occurrences = []
@@ -788,9 +806,31 @@ def mappingStages(program: AnyValue, plans: list[MappingScopePlan], mode: str) -
 					continue
 				if isinstance(value.get("handle"), str):
 					if not plan.update:
+						derived = compositeHandle(plan, value, identities) if plan.keyParts else None
+						if derived:
+							value["handle"] = derived
 						# An instance known only by reference (no existence claim) cannot be tested: it is not skipped
 						active = presenceSelected if plan.presence else whenSelected
 						if occurrence["location"] not in present or occurrence["value"]["@handle"] in active:
+							if plan.registry:
+								policy = plan.registry
+								source = value["handle"]
+								request = {"namespace": policy["namespace"], "type": policy["type"], "minted": policy["minted"],
+									"source": source, "lookupOnly": occurrence["location"] not in present,
+									"keys": {k: value["alt" + k] for k in policy["alternates"] if isPresent(value.get("alt" + k))}}
+								if isPresent(value.get("primary")):
+									request["primary"] = handleOf(policy["type"], value["primary"])
+								answer = yield env.IdentityResolve(request)
+								if answer.get("conflict"):
+									conflicts.append({"type": plan.target, "source": source, "location": occurrence["location"]})
+									continue
+								value["handle"] = answer["handle"]
+								if value["handle"] != source:
+									derived = value["handle"]
+								if answer.get("alias"):
+									links.append({"same": [value["handle"], source], "by": "ref:" + policy["namespace"], "type": plan.target})
+							if derived or isPresent(value.get("primary")):
+								identities[occurrence["value"]["@handle"], plan.target] = value["handle"]
 							selected.setdefault(occurrence["value"]["@handle"], set()).add(plan.target)
 							if plan.scopeName:
 								named.setdefault(occurrence["value"]["@handle"], {})[plan.name] = value["handle"]
@@ -801,7 +841,7 @@ def mappingStages(program: AnyValue, plans: list[MappingScopePlan], mode: str) -
 					unresolved.append({"type": plan.target, "handle": occurrence["value"]["@handle"], "location": occurrence["location"], "reasons": [str(MappingCodes.ReferenceUnmapped)]})
 		skipped = {handle: set(types) - selected.get(handle, set()) for handle, types in targets.items() if set(types) - selected.get(handle, set())}
 		return {"state": state, "correspondence": correspondence, "targets": targets, "scopeTargets": scopeTargets, "unresolved": unresolved, "skipped": skipped,
-			"named": named}
+			"named": named, "identityLinks": links, "identityConflicts": conflicts}
 
 	def unfold(resolved):
 		index = StateIndex(resolved["state"], model)
@@ -898,6 +938,10 @@ def emitMapping(program: AnyValue, plans: list[MappingScopePlan], collected: dic
 		emitter.unidentified.append({"src": "", "type": item["type"]})
 		emitter.gaps.append({"target": item["type"], "reason": item["reasons"][0] if item["reasons"] else str(MappingCodes.ReferenceUnmapped), "location": item["location"]})
 	log = emitter.builder.finish()
+	for link in collected.get("identityLinks", []):
+		for handle in link["same"]:
+			log["instances"].setdefault(handle, {"type": link["type"]})
+		log["claims"].append({"n": len(log["claims"]) + 1, "same": link["same"], "by": link["by"], "at": runTime})
 	counts: dict[str, int] = {}
 	for claim in log["claims"]:
 		if (src := claim.get("src")) is not None:
@@ -909,7 +953,7 @@ def emitMapping(program: AnyValue, plans: list[MappingScopePlan], collected: dic
 		if (src := claim.pop("src", None)) is not None:
 			claim["src"] = aliases[src]
 	stale = [{**item, "src": item["src"]} for item in emitter.stale]
-	return {"log": log, "stale": stale, "unidentified": [{"src": token, "type": item["type"]} for item in emitter.unidentified for token in tokens],
+	return {"log": log, **({"identityConflicts": collected["identityConflicts"]} if collected.get("identityConflicts") else {}), "stale": stale, "unidentified": [{"src": token, "type": item["type"]} for item in emitter.unidentified for token in tokens],
 		"deleted": [], "formats": {}, "gaps": emitter.gaps, "mixed": emitter.mixed, "correspondence": collected["correspondence"],
 		"documents": [{"src": token, "at": runTime, "records": counts.get(token, 0)} for token in tokens]}
 

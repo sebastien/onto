@@ -15,7 +15,7 @@ from onto.integrations.hexa import HexaBindingOperator, HexaMappingOperator, Hex
 from onto.integrations.hexa.bundle import BUNDLE_FORMAT, bindingProgramJson, viewBundle  # noqa: E402
 
 
-def operator() -> HexaViewOperator:
+def operator(writes=None) -> HexaViewOperator:
 	source = loadOntology([Source("source.onto", "@ontology Source\nRecord\n  Id Text {key}\n  Name Text\nSpecial < Record\n")])
 	target = loadOntology([Source("target.onto", """@ontology Target
 @use Source as S
@@ -33,7 +33,20 @@ Entry
 	access = SimpleNamespace(describe=lambda step, value: {}, rootHandle=lambda key, value, kind: "Entry_" + value, discover=lambda state, key: (),
 		fetch=lambda step, value: ViewDocument({"rows": [{"id": value, "name": "Special record"}]}, "fixture"))
 	reads = {step: ViewRead(ViewInput("id", "Source/Special", "Id"), [binding]) for step in ("Second", "First")}
-	return HexaViewOperator(HexaMappingOperator(source, target, referential), mapping, reads, access)
+	return HexaViewOperator(HexaMappingOperator(source, target, referential), mapping, reads, access, writes=writes)
+
+
+def test_writes_upgrade_view_bundle():
+	from onto.integrations.hexa import Operation
+
+	remove = Operation("delete", "Source/Special", [], {"method": "DELETE", "path": "/records/{Id}"}, read="First")
+	host = operator({"remove": remove})
+	assert host.writes.choose("Source/Special", "delete", []) == ["remove"]
+	assert "remove" not in host.operations
+	bundle = json.loads(json.dumps(viewBundle(host)))
+	assert bundle["format"] == "onto.view-bundle/3"
+	assert bundle["operations"][0]["name"] == "remove"
+	assert bundle["operations"][0]["read"] == "First"
 
 
 def test_a_view_bundle_is_json_with_the_catalogue_in_its_order():

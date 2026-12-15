@@ -34,12 +34,15 @@
       "type": "object",
       "required": ["type"],
       "additionalProperties": false,
-      "oneOf": [
+      "if": { "required": ["parts"] },
+      "then": { "not": { "anyOf": [{ "required": ["keys"] }, { "required": ["minted"] }] } },
+      "else": { "oneOf": [
         { "description": "`key` policy: handles derived from the primary key.", "required": ["keys"], "not": { "required": ["minted"] } },
         { "description": "`minted` policy: generated handles; keys are alternate keys.", "required": ["minted"], "not": { "required": ["from"] } },
         { "description": "No identity policy; only the implicit-instance age.", "required": ["implicit"], "not": { "anyOf": [{ "required": ["keys"] }, { "required": ["minted"] }, { "required": ["from"] }] } }
-      ],
+      ] },
       "properties": {
+        "parts": { "$ref": "#/$defs/keys", "minItems": 2 },
         "type": { "$ref": "#/$defs/path" },
         "keys": { "$ref": "#/$defs/keys" },
         "minted": { "const": true },

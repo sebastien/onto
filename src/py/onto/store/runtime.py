@@ -32,7 +32,9 @@ from .origins import RE_ELEMENT_KEY, elementPath, holds, isA, originOf
 
 
 RE_HANDLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-STAMPS = ("seq", "recorded", "principal", "requestId", "bundle", "retract")
+STAMPS = ("seq", "recorded", "principal", "requestId", "bundle", "retract", "origin")
+# The author of the link a merge writes between two anchors; only the store writes as it (spec-08).
+MERGE_AUTHOR = "store:merge"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS partitions (scope TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, anchor TEXT NOT NULL,
 	generation INTEGER NOT NULL, head INTEGER NOT NULL, state TEXT NOT NULL, PRIMARY KEY (scope, id));
@@ -42,6 +44,7 @@ CREATE TABLE IF NOT EXISTS instances (scope TEXT NOT NULL, partition TEXT NOT NU
 	type TEXT NOT NULL, population TEXT, first INTEGER, PRIMARY KEY (scope, partition, generation, handle));
 CREATE TABLE IF NOT EXISTS versions (scope TEXT NOT NULL, partition TEXT NOT NULL, generation INTEGER NOT NULL, slot TEXT NOT NULL,
 	version INTEGER NOT NULL, PRIMARY KEY (scope, partition, generation, slot));
+CREATE TABLE IF NOT EXISTS merges (scope TEXT, partition TEXT, request TEXT, principal TEXT, answer TEXT, PRIMARY KEY(scope,partition,request));
 CREATE TABLE IF NOT EXISTS retries (scope TEXT NOT NULL, partition TEXT NOT NULL, request TEXT NOT NULL, digest TEXT NOT NULL,
 	answer TEXT NOT NULL, recorded TEXT NOT NULL, PRIMARY KEY (scope, partition, request));
 CREATE TABLE IF NOT EXISTS reads (scope TEXT NOT NULL, partition TEXT NOT NULL, principal TEXT NOT NULL, selection TEXT NOT NULL,
@@ -365,6 +368,66 @@ class ObservationStore:
 			if not whole and not holds(self.bundle, origin, type, statement):
 				raise invalid("slot.not-held", f"The store does not hold this slot of '{handle}': its system of record does", n)
 
+	def merge(self, request: Any, partitionId: str, body: Json) -> Json:
+		"""Atomically import a host-confirmed merge and retain its receipt."""
+		scope, principal = self.authorize(request, partitionId, "merge")
+		if not isinstance(body, dict) or not isinstance(body.get("requestId"), str) or not body["requestId"]:
+			raise invalid("requestId", "A merge needs a request ID")
+		if len(canonical(body).encode()) > self.limits["requestBytes"]:
+			raise StoreError(413, "too_large", "The request is larger than the store accepts")
+		old = body.get("absorbed")
+		if body.get("confirmed") is not True or not isinstance(old, str) or old == partitionId or old.partition("/")[0] != partitionId.partition("/")[0]:
+			raise invalid("merge", "Confirm two distinct partitions of the same kind")
+		if self.authorize(request, old, "merge") != (scope, principal):
+			raise StoreError(403, "forbidden", "Merge grants must match")
+		key = (scope, partitionId, body["requestId"])
+		with self.db:
+			self.db.execute("BEGIN IMMEDIATE")
+			row = self.db.execute("SELECT principal, answer FROM merges WHERE scope=? AND partition=? AND request=?", key).fetchone()
+			if row and row[0] == principal and json.loads(row[1])["absorbed"] == old:
+				return json.loads(row[1])
+			if row or self.db.execute("SELECT 1 FROM retries WHERE scope=? AND partition=? AND request=?", key).fetchone():
+				raise StoreError(409, "request_reused", "This request ID was used for another operation")
+			keep, source = self.partition(scope, partitionId), self.partition(scope, old)
+			for part in (keep, source):
+				if part.state != "active":
+					raise StoreError(409, "lifecycle", f"Partition '{part.id}' is {part.state}")
+			dst = (scope, partitionId, keep.generation)
+			src = (scope, old, source.generation)
+			stamp = {"principal": principal, "requestId": body["requestId"], "recorded": timeText(self.clock()), "bundle": self.bundle["revision"]}
+			for handle, name, population, first in self.db.execute("SELECT handle,type,population,first FROM instances WHERE scope=? AND partition=? AND generation=?", src).fetchall():
+				if keep.types.get(handle, name) != name or population and keep.members.get(handle, population) != population:
+					raise StoreError(409, "merge", "Incompatible partition members")
+				keep.types[handle] = name
+				if handle == source.anchor:
+					population = first = None
+				self.db.execute("INSERT INTO instances VALUES (?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET population=COALESCE(instances.population,excluded.population), first=COALESCE(instances.first,excluded.first)",
+					(*dst, handle, name, population, keep.head + first if first else None))
+			start = keep.head + 1
+			for kind, raw in self.db.execute("SELECT kind,body FROM entries WHERE scope=? AND partition=? AND generation=? AND kind IN ('statement','link') ORDER BY seq", src).fetchall():
+				entry = json.loads(raw)
+				entry.setdefault("origin", {"partition": old, "generation": source.generation, "seq": entry["seq"]})
+				keep.head += 1
+				self.db.execute("INSERT INTO entries VALUES (?,?,?,?,?,?)", (*dst, keep.head, kind, canonical(entry | {"seq": keep.head})))
+			keep.head += 1
+			link = stamp | {"seq": keep.head, "same": [keep.anchor, source.anchor], "by": MERGE_AUTHOR, "src": self.bundle["edit"]}
+			self.db.execute("INSERT INTO entries VALUES (?,?,?,?,'statement',?)", (*dst, keep.head, canonical(link)))
+			statements = self.statements(keep)
+			state = self.reconcile(keep, statements)
+			if not any(c.get("same") == link["same"] for c in state.claims):
+				raise StoreError(409, "merge", "Incompatible anchor identities")
+			for slot, (_, version) in self.slotVersions(statements).items():
+				self.db.execute("INSERT OR REPLACE INTO versions VALUES (?,?,?,?,?)", (*dst, slot, version))
+			source.head += 1
+			record = stamp | {"seq": source.head, "state": "orphaned", "reason": "merged", "survivor": partitionId}
+			self.db.execute("INSERT INTO entries VALUES (?,?,?,?,'lifecycle',?)", (*src, source.head, canonical(record)))
+			for part, status in [(keep, "active"), (source, "orphaned")]:
+				self.db.execute("UPDATE partitions SET head=?, state=? WHERE scope=? AND id=?", (part.head, status, scope, part.id))
+				self.changed(scope, part.id)
+			answer = {"partition": partitionId, "absorbed": old, "generation": keep.generation, "from": start, "head": keep.head, "recorded": stamp["recorded"]}
+			self.db.execute("INSERT INTO merges VALUES (?,?,?,?,?)", (*key, principal, canonical(answer)))
+			return answer
+
 	def append(self, request: Any, partitionId: str, body: Json) -> Json:
 		"""Append a batch to a partition: whole or not at all (spec-08 "Batches")."""
 		scope, principal = self.authorize(request, partitionId, "append")
@@ -376,6 +439,8 @@ class ObservationStore:
 		payload = {"observations": body.get("observations"), "expect": body.get("expect", []), "links": body.get("links", [])}
 		digest = hashlib.sha256(canonical(payload).encode()).hexdigest()
 		now = self.clock()
+		if self.db.execute("SELECT 1 FROM merges WHERE scope=? AND partition=? AND request=?", (scope, partitionId, body["requestId"])).fetchone():
+			raise StoreError(409, "request_reused", "This request ID was used for another operation")
 		if retry := self.retry(partition, body["requestId"], now):
 			if retry[0] != digest:
 				raise StoreError(409, "request_reused", "This request ID was used for another batch")
@@ -387,6 +452,8 @@ class ObservationStore:
 		if observations.obs.get("scope") != scope:
 			raise invalid("scope", f"The batch's scope must be the store's, '{scope}'")
 		batch = sorted([claim | {} for claim in observations.claims] + [claim | {"retract": True} for claim in observations.retractions], key=lambda item: item["n"])
+		if any(item.get("by") == MERGE_AUTHOR for item in batch):
+			raise invalid("by", f"Only the store may write as {MERGE_AUTHOR}")
 		if len(batch) > self.limits["statementsPerBatch"]:
 			raise StoreError(413, "too_large", f"A batch holds at most {self.limits['statementsPerBatch']} statements")
 		# NOTE: The kind types the anchor when no statement does, as `validate` does.
@@ -606,7 +673,16 @@ class ObservationStore:
 	def slotVersions(self, statements: list[Json]) -> dict[str, tuple[Json, int]]:
 		"""Each slot's identity and version: the `seq` of the latest statement that changed it."""
 		found: dict[str, tuple[Json, int]] = {}
+		aliases = {}
+		for entry in reversed(statements):
+			if entry.get("by") == MERGE_AUTHOR and "same" in entry:
+				keep, old = entry["same"]
+				aliases[old] = aliases.get(keep, keep)
 		for entry in statements:
+			if entry.get("s") in aliases:
+				entry = entry | {"s": aliases[entry["s"]]}
+			if aliases and "roles" in entry:
+				entry = entry | {"roles": {role: aliases.get(h, h) for role, h in entry["roles"].items()}}
 			subject = self.subjectOf(entry)
 			if entry.get("retract") and entry.get("exists") and "p" not in entry:
 				for key, (slot, _) in list(found.items()):
@@ -662,6 +738,10 @@ class ObservationStore:
 			raise invalid("asOf", f"asOf is a seq of the log, at most {partition.head}")
 		statements = self.statements(partition, through)
 		subjects, cursors = self.selection(partition, body.get("select"), through)
+
+		if partition.state == "orphaned" and through == partition.head and "orphaned" not in include:
+			subjects.clear()
+			cursors.clear()
 
 		def selected(item: Json) -> bool:
 			subject = self.subjectOf(item)

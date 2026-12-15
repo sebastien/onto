@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 from hexa.shapes import encode
@@ -17,12 +18,13 @@ from ...functions.model import FunctionLibrary
 from ...inventory.model import Inventory
 from ...mapping.model import Mapping
 from ...mapping.operations import mappingFromJson
-from ...observations.model import Observations
+from ...observations.model import Observations, RE_DURATION
 from ...observations.operations import observationsFromJson
 from ...ontology.model import Model, Ontology
-from .compiler import BindingCompiler, MappingCompiler
+from .compiler import BindingCompiler, CompileError, MappingCompiler
+from .vocabulary import MappingCodes
 from .model import BindingProgram, BindingReport, MappingProgram, MappingReport, Outcome, ReportGap, ScopeProgram, StageNamespace, WriteReport
-from .runs import RunSettings, approveLog, runStages
+from .runs import IMPLICIT_AGE, RunSettings, approveLog, runStages
 from .stages import bindingStages
 from .unfold import MappingScopePlan, mappingStages
 from .writing import BindingWriteProgram, WriteCompiler, Writer, writeStages
@@ -41,7 +43,7 @@ def reportGaps(items: list[dict]) -> list[ReportGap]:
 def reportOf(data: dict, factory: type = BindingReport) -> BindingReport:
 	"""A report dataclass from a run's JSON report."""
 	report = factory(gaps=reportGaps(data.get("gaps", [])), formats=data.get("formats", {}), fields=data.get("fields"), stale=data.get("stale", []))
-	for key in ("held", "confirmed", "lapsed", "safeguards", "formatChanges", "lossy", "mixed", "correspondence"):
+	for key in ("held", "confirmed", "lapsed", "safeguards", "formatChanges", "lossy", "mixed", "correspondence", "identityConflicts", "implicitCounts", "implicitWarnings"):
 		if key in data and hasattr(report, key):
 			setattr(report, key, data[key])
 	return report
@@ -139,9 +141,13 @@ class HexaMappingOperator:
 	"""Compile and interpret mappings between two ontologies, with an optional referential for target handles."""
 
 	def __init__(self, fromOntology: Ontology, toOntology: Ontology, referential: Any = None, mode: str = "strict",
-		libraries: list[FunctionLibrary] | None = None, implementations: dict | None = None, ontologies: list[Ontology] | None = None):
+		libraries: list[FunctionLibrary] | None = None, implementations: dict | None = None, ontologies: list[Ontology] | None = None,
+		implicitAge: str = IMPLICIT_AGE):
 		if mode not in ("strict", "lenient"):
 			raise ValueError(f"Unknown mode '{mode}'")
+		if implicitAge != "never" and not RE_DURATION.fullmatch(implicitAge):
+			raise ValueError("implicitAge must be an ISO duration or never")
+		self.implicitAge = implicitAge
 		self.fromOntology = fromOntology
 		self.toOntology = toOntology
 		self.referential = referential
@@ -176,7 +182,17 @@ class HexaMappingOperator:
 				item.scope.present is not None, [[segment.key for segment in item.segments(path)] for path in item.paths(item.scope.present)],
 				item.scope.into is not None, [[segment.key for segment in item.segments(path)] for path in item.paths(item.scope.into)],
 				{key: (typePath, [segment.key for segment in item.segments(steps)]) for key, (typePath, steps) in item.sourceRefs.items()},
-				scopeName=item.scope.name if item.scope.into is None else None))
+				scopeName=item.scope.name if item.scope.into is None else None, keyParts=item.keyParts, registry=item.registry))
+		if compiler.hasComposite:
+			dependencies = TopologicalSorter()
+			for plan in plans:
+				dependencies.add(plan.target, *(tag[4:] for tag in plan.keyParts if tag.startswith("ref:")))
+			try:
+				ranks = {path: i for i, path in enumerate(dependencies.static_order())}
+			except CycleError as error:
+				raise CompileError(MappingCodes.PolicyUnsupported, "Cyclic composite key dependencies") from error
+			for plan in plans:
+				plan.keyRank = ranks[plan.target]
 		scopes = [plan.program for plan in plans]
 		program = MappingProgram(self.fromOntology, self.toOntology, mapping, self.mode, dict(compiler.slots), {scope.name: scope.shape for scope in scopes},
 			{scope.name: scope.template for scope in scopes}, sorted(compiler.used), StageNamespace({}), scopes,
@@ -184,7 +200,7 @@ class HexaMappingOperator:
 		members = mappingStages(program, plans, self.mode)
 		header = mapping.header
 		settings = RunSettings(self.toOntology, f"map:{mapping.fromNamespace}->{mapping.toNamespace}", self.mode, "document",
-			str(header.get("retract", "20%")), int(header.get("confirm", 1)))
+			str(header.get("retract", "20%")), int(header.get("confirm", 1)), referential=self.referential, implicitAge=self.implicitAge)
 		members |= runStages(settings, members["MappingRead"], "Mapping")
 		program.stages = StageNamespace(members)
 		return program

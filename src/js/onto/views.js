@@ -25,6 +25,7 @@ import { REGISTRY, member } from "hexa/core.js";
 import { parallel, pipe, plan, validate } from "hexa/combinators.js";
 import { run } from "hexa/runtime.js";
 import { loadBindingProgram } from "./binding.js";
+import { SourceOperator } from "./changes.js";
 import { arithmetic } from "./functions.js";
 import { loadMappingProgram } from "./mapping.js";
 import { Model, unkeyed } from "./model.js";
@@ -365,7 +366,14 @@ export class ViewOperator {
 		this.keyTypes = bundle.keyTypes;
 		this.programs = {};
 		for (const [key, program] of Object.entries(bundle.bindings)) this.programs[key] = loadBindingProgram(program, this.sourceModel, { implementations });
+		this.writes = bundle.operations?.length ? new SourceOperator(bundle, { access, implementations, operations }, this.programs) : null;
 		this.mapping = loadMappingProgram(bundle.mapping, this.sourceModel, this.targetModel, { implementations });
+	}
+
+	/** Direct source changes use the host's transport, independently of the view's read cache. */
+	async changeSource(change, options) {
+		if (!this.writes) throw new Error("readonly: view has no operation declarations");
+		return this.writes.changeSource(change, options);
 	}
 
 	/** Resolve selectors to declared projections, preferring exact population names. */
@@ -538,7 +546,7 @@ export class ViewOperator {
 		if (!table) throw new Error(`${view}: no list read of ${rooted.input.path}`);
 		if (!query || typeof query !== "object" || Array.isArray(query) || Object.keys(query).some(key => !["filter", "search", "sort", "page"].includes(key)))
 			throw new Error(`${view}: a query is {filter?, search?, sort?, page?}`);
-		const parameters = {}, filter = query.filter, search = query.search, stored = [], modes = new Set();
+		const parameters = {}, filter = query.filter, search = query.search, stored = [], modes = new Set(), requirements = [];
 		let empty = false;
 		if (search != null && typeof search !== "string") throw new Error(`${view}: a search is text`);
 		if (search) {
@@ -566,6 +574,7 @@ export class ViewOperator {
 			const filters = Object.hasOwn(table.filters, predicate.field) ? table.filters[predicate.field] : {};
 			const entry = Object.hasOwn(filters, operator) ? filters[operator] : null;
 			if (!entry) throw new Error(`Session.Unfilterable: ${view} cannot filter ${predicate.field} by ${operator}`);
+			requirements.push(...Object.entries(entry.requires ?? {}));
 			if (Object.hasOwn(parameters, entry.parameter)) throw new Error(`Session.Unfilterable: ${predicate.field} fills the same parameter more than once`);
 			if (entry.bound) {
 				try {
@@ -587,15 +596,28 @@ export class ViewOperator {
 			}
 			parameters[entry.parameter] = value;
 		}
+		for (const [key, required] of requirements) {
+			const actual = Object.hasOwn(parameters, key) ? parameters[key] : required;
+			if (Array.isArray(required)) {
+				if (!Array.isArray(actual)) throw new Error(`Session.Unfilterable: ${key} expects a list`);
+				parameters[key] = actual.filter(value => required.includes(value));
+				if (!parameters[key].length) empty = true;
+			} else if (actual !== required) empty = true;
+			else parameters[key] = required;
+		}
 		const sort = query.sort ?? [];
 		if (!Array.isArray(sort) || sort.length > 1) throw new Error(`Session.Unsortable: ${view} sorts by one field`);
 		if (!sort.length && table.sortDefault !== undefined) {
 			parameters[table.sort] = table.sortDefault;
-			if (table.direction) parameters[table.direction] = this.reads[table.read].list.parameters[table.direction].asc;
+			if (table.direction) parameters[table.direction] = this.reads[table.read].list.parameters[table.direction][table.sortDefaultDirection ?? "asc"];
 		}
 		for (const item of sort) {
-			const spelling = item && typeof item === "object" ? table.sorts[item.field] : undefined, direction = item?.direction ?? "asc";
-			if (spelling === undefined || !["asc", "desc"].includes(direction)) throw new Error(`Session.Unsortable: ${view} cannot sort by ${JSON.stringify(item)}`);
+			if (!item || typeof item !== "object" || Object.hasOwn(item, "field") === Object.hasOwn(item, "source"))
+				throw new Error(`Session.Unsortable: ${view} cannot sort by ${JSON.stringify(item)}`);
+			const source = Object.hasOwn(item, "source"), names = source ? table.sourceSorts ?? {} : table.sorts;
+			const attr = source ? item.source : item.field, { direction = "asc" } = item;
+			const spelling = typeof attr === "string" && Object.hasOwn(names, attr) ? names[attr] : undefined;
+			if (spelling === undefined || !["asc", "desc"].includes(direction) || (direction === "desc" && !table.direction)) throw new Error(`Session.Unsortable: ${view} cannot sort by ${JSON.stringify(item)}`);
 			parameters[table.sort] = spelling;
 			if (table.direction) parameters[table.direction] = this.reads[table.read].list.parameters[table.direction][direction];
 		}

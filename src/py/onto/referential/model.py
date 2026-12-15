@@ -27,6 +27,7 @@ class Policy:
 	implicit: str | None = None
 	doc: str | None = None
 	loc: Loc | None = None
+	composite: bool = False
 
 
 @dataclass(slots=True)

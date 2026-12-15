@@ -109,6 +109,35 @@ export class ObservationStore {
 		return this.partitions.get(key);
 	}
 
+	/** Merge a confirmed partition (`body.absorbed`) into `partitionId`, both under matching grants (spec-08 "Merges"). */
+	async merge(request, partitionId, body) {
+		const [scope, principal] = await this.authorize(request, partitionId, "merge");
+		if (typeof body?.requestId !== "string" || !body.requestId) throw invalid("requestId", "A merge needs a request ID");
+		if (bytes(canonical(body)) > this.limits.requestBytes) throw new StoreError(413, "too_large", "The request is larger than the store accepts");
+		const { absorbed, requestId } = body;
+		if (body.confirmed !== true || typeof absorbed !== "string" || absorbed === partitionId || absorbed.split("/")[0] !== partitionId.split("/")[0])
+			throw invalid("merge", "Confirm two distinct partitions of the same kind");
+		const [otherScope, otherPrincipal] = await this.authorize(request, absorbed, "merge");
+		if (scope !== otherScope || principal !== otherPrincipal) throw new StoreError(403, "forbidden", "Merge grants must match");
+		const operation = { principal, requestId, absorbed }, key = canonical({ ...operation, partitionId });
+		const keep = this.partition(scope, partitionId), source = this.partition(scope, absorbed);
+		let answer = await keep.checkMerge(operation);
+		if (!answer) {
+			const snapshot = await source.prepareMerge(key);
+			try {
+				answer = snapshot.answer ?? await keep.importMerge(operation, snapshot);
+			} catch (error) {
+				// A lost response may hide a committed import. Only a definite refusal releases the source.
+				if (error instanceof StoreError && error.status < 500) await source.cancelMerge(key);
+				throw error;
+			}
+		}
+		if (!this.partitionFor) await this.scope(scope).record(keep.change());
+		await source.finishMerge(key, answer);
+		if (!this.partitionFor) await this.scope(scope).record(source.change());
+		return answer;
+	}
+
 	/** Append a batch to a partition: whole or not at all (spec-08 "Batches"). */
 	async append(request, partitionId, body) {
 		const [scope, principal] = await this.authorize(request, partitionId, "append");

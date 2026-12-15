@@ -142,6 +142,10 @@ def validateReferential(ontologies: list[Ontology], ref: Referential) -> Referen
 			attr = model.lookup(policy.type, key)
 			if attr is None or annotation(attr.ann, "key") is not True:
 				diag.error("key", f"Policy key '{policy.type}.{key}' must name an attribute declared {{key}}", policy.loc)
+			elif policy.composite:
+				kind = model.resolveType(attr.type, attr.ann)
+				if (attr.card or model.defaultCard) in ("*", "+") or not (kind.kind in ("entity", "relation", "vocab") or kind.builtin in ("Text", "Integer", "Number")):
+					diag.error("key", f"Invalid composite key part '{policy.type}.{key}'", policy.loc)
 		if hasIdentity(policy):
 			if policy.type in identities:
 				diag.error("duplicate", f"Two identity policies for '{policy.type}'", policy.loc)

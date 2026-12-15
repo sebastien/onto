@@ -119,3 +119,35 @@ test("browsers of listed origins may call it, others may not", async () => {
 });
 
 // EOF
+
+test("a lost import response leaves the source frozen and a retry after restart completes once", async () => {
+	const databases = new Map();
+	const open = () => new ObservationStore(BUNDLE, {
+		storageFor: (_, id) => {
+			if (!databases.has(id)) databases.set(id, sqlite());
+			return databases.get(id);
+		},
+		authorize: () => ({ scope: "adviser-app", principal: "user:adviser" }),
+	});
+	const keep = "Client/Person_U2", body = { requestId: "merge", absorbed: PARTITION, confirmed: true };
+	const store = open();
+	await store.append(null, PARTITION, { requestId: "a", observations: BATCH });
+	const second = JSON.parse(JSON.stringify(BATCH).replaceAll("Person_U1", "Person_U2").replaceAll("IdentityCheck_C41", "IdentityCheck_C42").replaceAll("Document_D9", "Document_D10"));
+	await store.append(null, keep, { requestId: "b", observations: second });
+	const destination = store.partition("adviser-app", keep);
+	const write = destination.importMerge.bind(destination);
+	destination.importMerge = (...args) => {
+		write(...args);
+		throw new Error("response lost");
+	};
+	await expect(store.merge(null, keep, body)).rejects.toThrow("response lost");
+	const restarted = open();
+	await expect(restarted.append(null, PARTITION, { requestId: "c", observations: BATCH })).rejects.toThrow("Merge in progress");
+	const handler = storeHandler(restarted);
+	const client = storeClient({ base: "http://localhost/", fetch: (url, init) => handler.fetch(new Request(url, init)) });
+	const answer = await client.merge(keep, body);
+	expect(answer.head).toBe(17);
+	expect(await client.merge(keep, body)).toEqual(answer);
+	expect((await client.log(PARTITION)).entries).toHaveLength(9);
+	expect((await client.log(keep)).entries).toHaveLength(17);
+});

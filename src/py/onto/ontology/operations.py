@@ -254,6 +254,11 @@ def validateMap(model: Model, decl: Decl, diag: Diagnostics, targetModel: Model 
 		return set(resolved.values or [])
 
 	fromValues, toValues = vocabulary(decl.mapFrom, model), vocabulary(decl.mapTo, targetModel or model)
+	single = annotation(decl.ann, "single")
+	if single is not None and single is not True:
+		diag.error("annotation", "single is a flag", decl.loc)
+	if single is True and len({line.fromValue for line in decl.mapLines}) != len(decl.mapLines):
+		diag.error("duplicate", "A single map allows at most one line per source value", decl.loc)
 	pairs: set[tuple[str, str | None]] = set()
 	excluded = {line.fromValue for line in decl.mapLines if line.toValue is None}
 	for line in decl.mapLines:

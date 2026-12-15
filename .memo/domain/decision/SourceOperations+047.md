@@ -1,19 +1,18 @@
 ---
 identity: "onto:decision:source-operations"
 created: 2026-12-08T18:27:32.299126+00:00
-updated: 2026-12-08T18:28:03.867736+00:00
+updated: 2026-12-15T20:02:10+00:00
 title: "Source operations: run spec-10 operations from changes in source terms, before reversal"
-status: proposed
-date: "2026-12-09"
+status: accepted
+date: "2026-12-16"
 code: DEC0047
 ---
 # Source operations: run spec-10 operations from changes in source terms, before reversal
 
-**Status**: proposed (not decided). **Date**: 2026-12-09.
+**Status**: accepted on 2026-12-16. **Proposed**: 2026-12-09.
 
 **Context**: spec-10 (`domain/decision:Operations+030`) reaches an operation
-only from a change set on target slots: reverse, plan, then run. Nothing of it
-is implemented. A consumer needs the second half sooner than the first:
+only from a change set on target slots: reverse, plan, then run. At proposal time a consumer needed the second half sooner than the first.
 - **adviceos-crm** writes AdviceLink records from forms that edit the CRM's
   own concepts (needs analysis sections, households, policy covers), not
   AdviceOS facts. About forty of its integrations build request bodies, check
@@ -27,7 +26,7 @@ is implemented. A consumer needs the second half sooner than the first:
 - **Writing documents** exists in Python (`integrations/hexa/writing.py`,
   spec-06 Writing), not in JavaScript.
 
-**Proposal**: implement spec-10's operations, runs and results first, entered
+**Decision**: implement spec-10's operations, runs and results first, entered
 from **source changes**, and defer reversal, planning from target change sets
 and writability.
 
@@ -71,12 +70,9 @@ Uploads stay out, as spec-10 defers files.
   a second write runtime outside Onto, without `onto check`'s full-record
   check or conformance, replaced later anyway.
 
-**Open questions**:
-- whether the entry point belongs to sessions (spec-09) or to the hexa
-  integration, for hosts without a session, such as a Worker forwarding
-  edits;
-- how a source change names a row of a nested scope (a household's client
-  membership): by its source handle only, or also by its parent and key.
+**Entry point and rows**: run direct source changes through Hexa independently
+of sessions. A nested row requires its source handle. Defer parent-qualified
+row keys until a concrete integration needs them.
 
 Related: [domain/decision:Operations+030], [domain/decision:Sessions+028],
 [domain/decision:PredicateReversal+039]

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import asdict
 from typing import Any as AnyValue
 
 from hexa.shape import SLOTS, Slot, children as shapeChildren, compileShape, references as shapeSlots
@@ -22,8 +23,8 @@ from ...ontology.facts import NUMERIC, attrJson, modelJson
 from ...ontology.model import Model, ResolvedType, TypeExpr, ViewInput, isSetValued
 from ...ontology.rooted import Field, Hop, RootedView
 from ...text import annotation
-from .catalogue import ListDirection, ListFilter, ListKeys, ListRead, ListSearch, ListSort
-from .compiler import BindingCompiler, MappingCompiler
+from .catalogue import ListDirection, ListFilter, ListKeys, ListRead, ListSearch, ListSort, originalPaths, readSelection, sourceKey
+from .compiler import BindingCompiler, MappingCompiler, isMulti
 from .requests import requestTemplate
 
 # -----------------------------------------------------------------------------
@@ -34,6 +35,9 @@ from .requests import requestTemplate
 
 
 BUNDLE_FORMAT = "onto.view-bundle/2"
+# NOTE: Sessions and views with writes share version 3 (spec-10 "Compiling a host catalogue").
+SESSION_BUNDLE_FORMAT = "onto.view-bundle/3"
+OPERATION_BUNDLE_FORMAT = "onto.operation-bundle/1"
 RE_SELECTOR_SLOT = re.compile(r":\$([A-Za-z][A-Za-z0-9.]*)")
 # Standard slots every hexa runtime declares itself.
 STANDARD_SLOTS = ("Location", "Origin")
@@ -191,6 +195,8 @@ def mappingProgramJson(mapper: AnyValue, program: AnyValue, libraries: list | No
 			"contextOverride": plan.contextOverride, "contextualScope": plan.contextualScope, "contextInputs": plan.contextInputs,
 			"readsSelf": plan.readsSelf, "presence": plan.presence, "presenceInputs": plan.presenceInputs, "update": plan.update,
 			"targetInputs": plan.targetInputs, "sourceRefs": {key: [typePath, keys] for key, (typePath, keys) in plan.sourceRefs.items()},
+			**({"registry": plan.registry} if plan.registry else {}),
+			**({"keyParts": plan.keyParts} if plan.keyParts else {}), **({"keyRank": plan.keyRank} if plan.keyRank else {}),
 			**({"scopeName": plan.scopeName} if plan.scopeName else {})})
 	compiler = MappingCompiler(mapper.fromOntology, mapper.toOntology, mapping, mapper.referential, mapper.libraries if libraries is None else libraries,
 		mapper.implementations, mapper.ontologies)
@@ -212,7 +218,9 @@ def listParameterJson(item) -> dict:
 	if isinstance(item, ListKeys):
 		return {"kind": "keys", "mode": item.mode, "limit": item.limit}
 	if isinstance(item, ListSort):
-		return {"kind": "sort", "spellings": dict(item.spellings), **({"default": item.default} if item.default is not None else {})}
+		return {"kind": "sort", "spellings": dict(item.spellings), **({"default": item.default} if item.default is not None else {}),
+			**({"defaultDirection": item.defaultDirection} if item.defaultDirection != "asc" else {}),
+			**({"sourceFields": list(item.sourceFields)} if item.sourceFields else {})}
 	if isinstance(item, ListDirection):
 		return {"kind": "direction", "asc": item.asc, "desc": item.desc}
 	if isinstance(item, ListSearch):
@@ -250,30 +258,77 @@ def viewJson(operator: AnyValue, name: str, view: RootedView) -> dict:
 		"matches": operator.correspondences(view, operator.steps[name])}
 
 
-def viewBundle(operator: AnyValue) -> dict:
-	"""Everything a runtime needs to plan, read, map and project the views of a `HexaViewOperator`, without compiling."""
+def writeProgramJson(binder, program) -> dict:
+	"""Hexa projections for the request body, including the slots and codecs used only by the inverse."""
+	data = bindingProgramJson(binder, program.reading)
+	slots, scopes = set(), []
+	for scope in program.scopes:
+		slots |= shapeSlots(compileShape(scope.shape)) | shapeSlots(compileTemplate(scope.template))
+		scopes.append({"name": scope.name, "type": scope.type, "steps": scope.steps, "parent": scope.parent,
+			"shape": encode(scope.shape), "template": encode(scope.template), "leaves": [asdict(leaf) for leaf in scope.leaves]})
+	return data | {"slots": data["slots"] | slotsJson(slots), "scopes": scopes, "columns": program.binding.columns, "at": program.binding.at}
+
+
+def catalogueJson(catalogue) -> dict:
+	"""Share compiled read and confirmation bindings across operations and views."""
 	programs, ids, reads = {}, {}, {}
-	for step, read in operator.reads.items():
-		keys = []
-		for binding in read.bindings:
-			program = bindingProgramJson(operator.binder, operator.binder.compile(binding))
-			text = json.dumps(program, sort_keys=True)
-			if text not in ids:
-				ids[text] = f"b{len(ids) + 1}"
-				programs[ids[text]] = program
-			keys.append(ids[text])
+
+	def register(compiled):
+		program = bindingProgramJson(catalogue.binder, compiled)
+		if catalogue.programs:
+			program["originals"] = originalPaths(compiled.binding)
+		text = json.dumps(program, sort_keys=True)
+		if text not in ids:
+			ids[text] = f"b{len(ids) + 1}"
+			programs[ids[text]] = program
+		return ids[text]
+
+	for step, read in catalogue.reads.items():
+		keys = [register(catalogue.binder.compile(binding)) for binding in read.bindings]
 		reads[step] = {"input": inputJson(read.input), **({"provides": inputJson(read.provides)} if read.provides else {}), "bindings": keys,
 			"bindingNames": [binding.header.get("name", binding.ontology) for binding in read.bindings],
 			**({"request": requestTemplate(read)} if read.request is not None else {}), **({"source": read.source} if read.source is not None else {}),
 			**({"list": {"rows": read.rows, **({"total": read.total} if read.total else {}), **({"absent": read.absent} if read.absent != "omit" else {}),
 				"parameters": {key: listParameterJson(item) for key, item in read.parameters.items()}}} if isinstance(read, ListRead) else {})}
-	return {"format": BUNDLE_FORMAT, "source": modelJson(operator.sourceModel), "target": modelJson(operator.targetModel),
-		"bindings": programs, "reads": reads, "mapping": mappingProgramJson(operator.mapper, operator.mapProgram),
+	result = {"source": modelJson(catalogue.model), "bindings": programs, "reads": reads}
+	if catalogue.programs:
+		result["operations"] = []
+	for name, program in catalogue.programs.items():
+		op = program.declaration
+		key = sourceKey(catalogue.model, op.subject)
+		types = {}
+		for slot in sorted(program.slots | {key}):
+			attr = catalogue.model.lookupAttributePath(op.subject, slot)
+			if attr is None:
+				raise ValueError(f"{name}: unsupported source slot {slot}")
+			types[slot] = typeJson(catalogue.model.resolveType(attr.type, attr.ann), isMulti(catalogue.model, attr))
+		read = catalogue.reads.get(op.read)
+		nested = bool(read and any(scope.type == op.subject and {"each": True} in scope.path.get("path", [])
+			for binding in read.bindings for scope in binding.scopes))
+		selects = readSelection(catalogue.model, read.selects or {}) if read else {}
+		result["operations"].append({"name": name, "effect": op.effect, "subject": op.subject, "key": op.key, "recordKey": key,
+			"nested": nested, "selects": {member: sorted(values) for (kind, member), values in selects.items() if kind == op.subject},
+			"read": op.read, "arguments": op.arguments, "request": op.request, "conflict": op.conflict, "types": types,
+			"slots": sorted(program.slots), "unread": sorted(program.unread),
+			"body": [writeProgramJson(catalogue.binder, body) for body in program.body],
+			"response": [register(binding) for binding in program.response]})
+	return result
+
+
+def operationBundle(catalogue) -> dict:
+	"""Direct source changes without a session or target mapping."""
+	return {"format": OPERATION_BUNDLE_FORMAT, **catalogueJson(catalogue)}
+
+
+def viewBundle(operator: AnyValue) -> dict:
+	"""Views and optional direct source operations."""
+	return {"format": SESSION_BUNDLE_FORMAT if operator.writes.programs else BUNDLE_FORMAT, **catalogueJson(operator.writes),
+		"target": modelJson(operator.targetModel), "mapping": mappingProgramJson(operator.mapper, operator.mapProgram),
 		"keyTypes": {key: typeJson(item) for key, item in operator.keyTypes.items()},
 		"inputTargets": {key: sorted(items) for key, items in operator.inputTargets.items()},
 		"views": {name: viewJson(operator, name, view) for name, view in operator.views.items()}}
 
 
-__all__ = ["BUNDLE_FORMAT", "bindingProgramJson", "mappingProgramJson", "modelJson", "viewBundle"]
+__all__ = ["BUNDLE_FORMAT", "OPERATION_BUNDLE_FORMAT", "SESSION_BUNDLE_FORMAT", "bindingProgramJson", "mappingProgramJson", "modelJson", "operationBundle", "viewBundle"]
 
 # EOF

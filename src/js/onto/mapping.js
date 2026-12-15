@@ -12,7 +12,7 @@ import { Policy, collect, each, lift, pipe, project } from "hexa/combinators.js"
 import { Registry } from "./program.js";
 import { ClaimsBuilder, cleanValue, named, namedStage, registerFunctions } from "./stages.js";
 import { conditionHolds, isPresent, reasonCode, textOf } from "./vocabulary.js";
-import { RE_DECIMAL, clone, compareCodePoints, compareTimestamps, handleOf, intersectIntervals as intersect, isAbsent, isSet, isUnknown, valueKey } from "./values.js";
+import { RE_DECIMAL, clone, compareCodePoints, compareTimestamps, encodeKey, handleOf, keyText, intersectIntervals as intersect, isAbsent, isSet, isUnknown, valueKey } from "./values.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -667,6 +667,10 @@ function emitMapping(program, collected, runTime) {
 		emitter.gaps.push({ target: item.type, reason: item.reasons[0] ?? ReferenceUnmapped, location: item.location });
 	}
 	const log = emitter.builder.finish();
+	for (const { same, by, type } of collected.identityLinks ?? []) {
+		for (const handle of same) log.instances[handle] ??= { type };
+		log.claims.push({ n: log.claims.length + 1, same, by, at: runTime });
+	}
 	const counts = new Map();
 	for (const claim of log.claims) if (claim.src !== undefined && claim.src !== null) counts.set(claim.src, (counts.get(claim.src) ?? 0) + 1);
 	const tokens = sortCodePoints(new Set([...collected.sources, ...counts.keys()]));
@@ -679,7 +683,7 @@ function emitMapping(program, collected, runTime) {
 		claim.src = aliases.get(src);
 	}
 	return {
-		log, stale: emitter.stale.map(item => ({ ...item })), unidentified: emitter.unidentified.flatMap(item => tokens.map(token => ({ src: token, type: item.type }))),
+		log, ...(collected.identityConflicts?.length ? { identityConflicts: collected.identityConflicts } : {}), stale: emitter.stale.map(item => ({ ...item })), unidentified: emitter.unidentified.flatMap(item => tokens.map(token => ({ src: token, type: item.type }))),
 		deleted: [], formats: {}, gaps: emitter.gaps, mixed: emitter.mixed, correspondence: collected.correspondence,
 		documents: tokens.map(token => ({ src: token, at: runTime, records: counts.get(token) ?? 0 })),
 	};
@@ -700,7 +704,8 @@ function mappingStages(program) {
 		const index = new StateIndex(state, model);
 		let unfolder = new Unfolder(index, null);
 		const correspondence = {}, targets = {}, scopeTargets = {}, named = {}, unresolved = [], selected = {}, present = new Set();
-		for (const plan of [...plans].sort((a, b) => Number(a.update) - Number(b.update))) {
+		const identities = new Map(), identityLinks = [], identityConflicts = [];
+		for (const plan of [...plans].sort((a, b) => Number(a.update) - Number(b.update) || (a.keyRank ?? 0) - (b.keyRank ?? 0))) {
 			if (plan.update) unfolder = new Unfolder(index, correspondence, targets, scopeTargets, {}, named);
 			const occurrences = [], targetConflicts = new Set(), whenSelected = new Set(), presenceOccurrences = [];
 			for (const handle of index.handlesOf(plan.source)) {
@@ -756,8 +761,35 @@ function mappingStages(program) {
 				}
 				if (typeof value.handle === "string") {
 					if (!plan.update) {
+						const parts = [];
+						for (const [index, tag] of (plan.keyParts ?? []).entries()) {
+							let part = value[`part${index}`];
+							if (tag.startsWith("ref:")) part = identities.get(part?.ref)?.get(tag.slice(4));
+							if (part === undefined || !isPresent(part)) break;
+							parts.push(`${encodeKey(tag)}:${encodeKey(keyText(part))}`);
+						}
+						const derived = parts.length > 0 && parts.length === plan.keyParts.length;
+						if (derived) value.handle = handleOf(plan.target, "!" + parts.join("+"));
 						const active = plan.presence ? presenceSelected : whenSelected;
 						if (!present.has(occurrence.location) || active.has(handle)) {
+							const resolvedSource = value.handle;
+							if (plan.registry) {
+								const { namespace, type, minted, alternates } = plan.registry, source = value.handle;
+								const keys = Object.fromEntries(alternates.filter(k => isPresent(value["alt" + k])).map(k => [k, value["alt" + k]]));
+								const request = { namespace, type, minted, source, lookupOnly: !present.has(occurrence.location), keys };
+								if (isPresent(value.primary)) request.primary = handleOf(type, value.primary);
+								const answer = yield env.IdentityResolve(request);
+								if (answer.conflict) {
+									identityConflicts.push({ type: plan.target, source, location: occurrence.location });
+									continue;
+								}
+								value.handle = answer.handle;
+								if (answer.alias) identityLinks.push({ same: [value.handle, source], by: "ref:" + namespace, type: plan.target });
+							}
+							if (derived || (plan.registry && value.handle !== resolvedSource) || (Object.hasOwn(value, "primary") && isPresent(value.primary))) {
+								if (!identities.has(handle)) identities.set(handle, new Map());
+								identities.get(handle).set(plan.target, value.handle);
+							}
 							(selected[handle] ??= new Set()).add(plan.target);
 							if (plan.scopeName) (named[handle] ??= {})[plan.name] = value.handle;
 						}
@@ -773,7 +805,7 @@ function mappingStages(program) {
 			const rest = Object.keys(types).filter(type => !selected[handle]?.has(type));
 			if (rest.length) skipped[handle] = rest;
 		}
-		return { state, correspondence, targets, scopeTargets, unresolved, skipped, named };
+		return { state, correspondence, targets, scopeTargets, unresolved, skipped, named, identityLinks, identityConflicts };
 	});
 
 	const unfold = resolved => {

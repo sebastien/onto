@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { expect, test } from "bun:test";
 import { Failure } from "hexa/shapes.js";
 import { failureFromData } from "hexa/core.js";
-import { http } from "hexa/http.js"; // Also declares the `Request` codes of failed requests that journals name.
+import { http, Request as RequestCode } from "hexa/http.js"; // Also declares the `Request` codes of failed requests that journals name.
 import { run } from "hexa/runtime.js";
 import { Model, ViewOperator, ViewReadError, loadBindingProgram, loadMappingProgram, printObservationsCompact, printObservationsLog } from "../../src/js/onto/index.js";
 import { pyJson, valueKey } from "../../src/js/onto/values.js";
@@ -16,6 +16,8 @@ import { Forbidden } from "../../src/js/onto/store/errors.js";
 import { ObservationStore } from "../../src/js/onto/store/store.js";
 import { Session, SessionViewOperator } from "../../src/js/onto/sessions.js";
 import { sqlite } from "./sqlite.js";
+
+import { SourceOperator } from "../../src/js/onto/changes.js";
 
 const PATH = process.env.ONTO_CONFORMANCE ?? "build/conformance.json";
 const data = existsSync(PATH) ? JSON.parse(readFileSync(PATH, "utf8")) : null;
@@ -147,6 +149,12 @@ async function replay(item, live = null) {
 	const clock = [...(item.clock ?? [])];
 	const env = { ClockRead: () => clock.length > 1 ? clock.shift() : clock[0], policy: { maxNodes: 1000000, ...item.policy },
 		...(item.replay ? { replay: item.replay } : {}) };
+	const identities = [...(item.identities ?? [])];
+	if (identities.length) env.IdentityResolve = request => {
+		const [expected, answer] = identities.shift();
+		expect(request).toEqual(expected);
+		return answer;
+	};
 	if (item.kind === "view") {
 		const operator = new ViewOperator(get(item.bundle), { access: access(get(item.access)), implementations: implementations(get(item.calls)) });
 		if (item.method === "plan") return operator.plan(item.view, item.seed, item.fields);
@@ -162,6 +170,7 @@ async function replay(item, live = null) {
 		? loadBindingProgram(get(item.program), model, { implementations: implementations(get(item.calls)) })
 		: loadMappingProgram(get(item.program), model, new Model(get(item.targetModel)), { implementations: implementations(get(item.calls)) });
 	const output = unwrap(await run(env, program.stages[item.kind === "binding" ? "BindingRead" : "MappingRead"], structuredClone(get(item.input))));
+	expect(identities).toHaveLength(0);
 	const keys = [...COMPARED[item.kind], ...(item.kind === "binding" && !item.formats ? ["formats"] : [])];
 	return Object.fromEntries(keys.map(key => [key, output[key]]));
 }
@@ -288,6 +297,29 @@ async function replaySession(item) {
 if (!data) test.skip(`conformance cases (record ${PATH} first)`, () => {});
 else for (const [index, item] of data.cases.entries()) {
 	const label = `${index} ${item.kind}${item.method ? " " + item.method : ""} ${item.test}`;
+	if (item.kind === "source-change") {
+		test(label, async () => {
+			const requests = [];
+			const host = new SourceOperator(get(item.bundle), { operations: { RequestSend(request) {
+				const recorded = item.requests[requests.length];
+				requests.push(request);
+				if (recorded.failure) throw new Failure(Failure.Effect, RequestCode[recorded.failure.code.split(".").at(-1)]);
+				return structuredClone(recorded.answer);
+			} } });
+			const result = host.changeSource(item.change, { dryRun: item.dryRun });
+			if (item.error) await expect(result).rejects.toBeDefined();
+			else expect(await result).toEqual(item.output);
+			const expected = item.requests.map(entry => entry.request);
+			if (item.change.effect === "create" && expected[0]?.body?.id) {
+				// A new run mints its own UUID. Its retries must use that same UUID.
+				expect(requests[0].body.id).toMatch(/^[0-9a-f-]{36}$/);
+				for (const req of requests) expect(req.body.id).toBe(requests[0].body.id);
+				for (const req of expected) req.body.id = requests[0].body.id;
+			}
+			expect(requests).toEqual(expected);
+		});
+		continue;
+	}
 	if (item.kind === "store-validate") {
 		test(label, () => expect(validated(item)).toEqual(item.outcome));
 		continue;

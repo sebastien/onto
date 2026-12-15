@@ -21,7 +21,7 @@ from ...observations.rooted import Evidence
 from ...ontology.rooted import Field, RootedView
 from ...store.origins import ORIGIN_SHARED, ORIGIN_STORE, RE_ELEMENT_KEY, elementPath, holds, isA, originOf, related
 from ...store.runtime import StoreError
-from .bundle import viewBundle
+from .bundle import SESSION_BUNDLE_FORMAT, viewBundle
 from .catalogue import ListKeys
 from .views import HexaViewOperator, ReadOutcome, ViewReadError, readWaves
 
@@ -55,13 +55,14 @@ class SessionViewOperator(HexaViewOperator):
 	operator's: `storeRead(body)`, a batch read of partitions, and `storeAppend(partition, body)`, an append.
 	"""
 
-	def __init__(self, mapper, mapping, reads, access, bundle: Json, scope: str, operations: dict | None = None, lists: dict | None = None):
+	def __init__(self, mapper, mapping, reads, access, bundle: Json, scope: str, operations: dict | None = None, lists: dict | None = None,
+		writes: dict | None = None):
 		# NOTE: The store comes first: compiling list views' queries asks which fields it holds and indexes.
 		self.bundle, self.scope = bundle, scope
 		self.system = mapping.fromNamespace
 		self.storeName = bundle["store"]
 		self.kinds = {kind["kind"]: kind for kind in bundle["kinds"]}
-		super().__init__(mapper, mapping, reads, access, operations, lists)
+		super().__init__(mapper, mapping, reads, access, operations, lists, writes)
 
 	# -- Holders -----------------------------------------------------------------
 
@@ -380,9 +381,6 @@ class KeySetTooLarge(ViewReadError):
 	"""An index answer with more keys than the list read's keys parameter takes (spec-09 "Key queries")."""
 
 	reason = "KeySetTooLarge"
-
-
-SESSION_BUNDLE_FORMAT = "onto.view-bundle/3"
 
 
 def sessionBundle(operator: SessionViewOperator) -> Json:

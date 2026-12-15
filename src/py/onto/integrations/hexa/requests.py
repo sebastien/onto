@@ -90,6 +90,11 @@ def templateStrings(item: object):
 			yield from templateStrings(entry)
 
 
+def templatePlaceholders(item: object) -> list[str]:
+	"""The placeholder names of a request template part, in order."""
+	return [name for text in templateStrings(item) for name in RE_PLACEHOLDER.findall(text)]
+
+
 # -----------------------------------------------------------------------------
 #
 # HIGH-LEVEL API
@@ -155,6 +160,25 @@ def requestFor(read: ViewRead, value: object) -> dict:
 		for key, item in request.items()}
 
 
+def writeRequest(template: dict, values: dict) -> dict:
+	"""An operation's `RequestSend` request (spec-10): path placeholders as encoded segments and every other value
+	filled once, without interpreting the inserted data. A placeholder without a value is `operation.unread`."""
+	request = {}
+	for name, item in template.items():
+		if name == "path":
+			if any(key not in values for key in RE_PLACEHOLDER.findall(item)):
+				raise ValueError("operation.unread: missing path value")
+			parts = RE_PLACEHOLDER.split(item)
+			request[name] = p(Template(*(Interpolation(values[text], text) if i % 2 else text for i, text in enumerate(parts))))
+		elif name in ("method", "api"):
+			request[name] = item
+		else:
+			if any(key not in values for key in templatePlaceholders(item)):
+				raise ValueError("operation.unread: missing request value")
+			request[name] = templateFillMany(item, values, "null", {})
+	return request
+
+
 def requestSource(read: ViewRead, request: dict, value: object) -> str:
 	"""A response's provenance token: the read's `source` template, else the request's API and path."""
 	if read.source is not None:
@@ -176,6 +200,6 @@ def checkRequest(step: str, read: ViewRead) -> None:
 		raise ValueError(f"{step}: a request is {{method?, path, api?, query?, headers?, body?}}, its path starting with / and naming only {{{read.input.name}}}")
 
 
-__all__ = ["METHODS", "REQUEST_KEYS", "checkListRequest", "checkRequest", "listRequestFor", "requestFor", "requestSource", "requestTemplate"]
+__all__ = ["METHODS", "REQUEST_KEYS", "checkListRequest", "checkRequest", "listRequestFor", "requestFor", "requestSource", "requestTemplate", "writeRequest"]
 
 # EOF

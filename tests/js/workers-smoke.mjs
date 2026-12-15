@@ -114,7 +114,14 @@ try {
 	await client().state(PARTITION);
 	await new Promise(resolve => setTimeout(resolve, 300));
 	assert.deepEqual((await client("server:app").changes()).entries, healed.entries, "a partition reports nothing it reported already");
-	console.log("Workers smoke passed: appends, retries, state, log and batch reads, preconditions, refusals, and the change feed and indexes over SQLite Durable Objects, with dropped reports made again");
+	const merge = { requestId: "merge", absorbed: PARTITION, confirmed: true };
+	const result = await client().merge("Client/Person_U2", merge);
+	assert.equal(result.head, 17);
+	assert.equal((await client().state(PARTITION)).state, "orphaned");
+	await runtime.dispose();
+	runtime = await start();
+	assert.deepEqual(await client().merge("Client/Person_U2", merge), result);
+	console.log("Workers smoke passed: confirmed merges, appends, retries, state, log and batch reads, preconditions, refusals, and the change feed and indexes over SQLite Durable Objects, with dropped reports made again");
 } finally {
 	await runtime?.dispose();
 	rmSync(directory, { recursive: true });

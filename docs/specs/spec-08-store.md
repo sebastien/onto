@@ -680,20 +680,37 @@ entries in the reference index.
 
 ## Merges
 
-When two anchors turn out to be the same instance, a merge moves the absorbed
+A host that has confirmed the upstream merge calls
+`POST /v1/partitions/{survivor}/merge` with
+`{"requestId":"m-12","absorbed":"Client/Person_B","confirmed":true}`.
+The host authorizes `merge` on both partitions for the same scope and
+principal. A client-supplied flag alone grants no authority. Both partitions
+must exist, be active, distinct and of the same kind. A store needs an edit
+source. The operation issues no request to the source system.
+
+The survivor records the original answer for retries. Return its partition
+ID, absorbed ID, generation, first copied seq (`from`), final seq (`head`)
+and merge time (`recorded`). Reusing the request ID for another pair on
+that survivor is a conflict. A pending transfer blocks new appends to the
+absorbed partition. A retry resumes the same transfer even after a restart.
+
+A merge moves the absorbed
 partition into the survivor:
 
 1. **Copy.** Copy the absorbed partition's statements into the survivor, in
    their order, with new `seq`s. They keep their metadata, stamps and
-   lifecycle states, and record where they came from.
+   lifecycle states, and record their original partition, generation and
+   sequence in `origin`. Copy home links in the same order. Preserve prior
+   origins on subsequent merges.
 2. **Link.** Append the identity link `survivor = absorbed` between the two
    anchors (spec-05), with the store file's `edit` source and
-   `by=store:merge`.
+   `by=store:merge`. Ordinary appends cannot use this author. Copied slots
+   advance the survivor’s versions, including slots from earlier merges.
 3. **Orphan.** Mark the absorbed partition `orphaned` with the reason `merged`,
    naming the survivor.
 
-The two partitions share no transaction, so a merge is identified by its
-request ID and resumes where it stopped. Members keep their handles: the link
+When partitions share a database the store can commit both changes atomically.
+Across databases the request ID lets a merge resume where it stopped. Members keep their handles: the link
 makes their references to the absorbed anchor resolve to the survivor.
 
 ## Authorization and audit

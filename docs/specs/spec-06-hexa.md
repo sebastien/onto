@@ -20,7 +20,7 @@ source observations, in the log form of
 [coverage](#coverage) and [re-running](#re-running); [mappings](#mappings)
 between ontologies, sharing re-running; and [writing](#writing): reversed mappings
 and documents written by bindings. Contextual facets in mappings preserve and
-translate their contexts; registry-backed identities are [deferred](#deferred).
+translate their contexts; registry-backed identities use [IdentityResolve](#identityresolve).
 
 ## Terms
 
@@ -132,7 +132,7 @@ ViewRead(ViewInput("isin", "Exchange/Instrument", "Isin"), [names],
   source="instrument/{isin}")
 ```
 
-`HexaViewOperator(mapper, mapping, reads, access, operations=None)` takes the
+`HexaViewOperator(mapper, mapping, reads, access, operations=None, lists=None, writes=None)` takes the
 hexa host operations of every run: `RequestSend` (usually `http(base, ...)` from
 `hexa.http`, with the host's credentials) and, optionally, `FailureClassify`. The
 adapter `access` holds what only the source system knows:
@@ -225,16 +225,16 @@ an observation store:
     `partition` and slot `version`.
 - **Catalogue.** It gains list reads (`ListRead`), and a read may declare page
   parameters.
-  - It also gains operations (`Operation`, [spec-10](spec-10-operations.md#declaration)):
+  - `writes` declares source operations (`Operation`, [spec-10](spec-10-operations.md#declaration)):
     an effect, a subject, body bindings used for writing, a request template, a
     preparatory read, arguments, and for creates a response and a key.
 - **Roots.** `rootHandle` may answer `null` when a root's handle is known only
   after reading.
-- **Bundles.** The future `onto.view-bundle/3` adds the store bundle, holders,
+- **Bundles.** A session's `onto.view-bundle/3` adds the store bundle, holders,
   list reads and list views ([Bundles and runtimes](spec-09-sessions.md#bundles-and-runtimes)).
-  It also adds the reverse of each `@system` mapping, the operations with
-  their body and response programs, and writability
-  ([spec-10](spec-10-operations.md#bundles-and-runtimes)).
+  Version 3 also carries direct operations with body and response programs
+  on views with or without a store. A standalone operation catalogue uses
+  `onto.operation-bundle/1` ([spec-10](spec-10-operations.md#bundles-and-runtimes)).
 - **Writing in JavaScript.** The JavaScript runtime runs the writing stages of
   [Writing documents](#writing-documents), reverse mappings and operations, so
   that sessions write in browsers and on servers.
@@ -401,10 +401,11 @@ log, report = ops.result(program, result)
 | `stages.py` | `DocumentRecordsCollect`, `DocumentFieldsDiscover`, `ClaimsEmit`, the stage namespace |
 | `runs.py` | Previous output, stale slots, retractions, safeguards, approval |
 | `operations.py` | `HexaBindingOperator`, `HexaMappingOperator` and their functional forms |
-| `catalogue.py` | `ViewRead`, link resolution and each view's reachable read steps |
+| `catalogue.py` | `ViewRead`, list reads, link resolution and each view's reachable read steps; `Operation` and `OperationCatalogue` (spec-10) |
 | `views.py` | `HexaViewOperator`, supplier planning, execution, rooted view reports and view reach |
-| `requests.py` | Read request templates filled into `RequestSend` requests and provenance tokens |
-| `bundle.py` | `viewBundle`: compiled programs, model facts and resolved views as JSON for the JavaScript runtime |
+| `requests.py` | Read and operation request templates filled into `RequestSend` requests, and provenance tokens |
+| `changes.py` | `SourceChange`: direct source changes through an operation's read, body, request and confirmation (spec-10) |
+| `bundle.py` | `viewBundle` and `operationBundle`: compiled programs, model facts, resolved views and operations as JSON for the JavaScript runtime |
 
 Tests follow the onto convention, `tests/T06-<n>-hexa-<name>.py`, and are skipped
 when hexa is not installed. Each `Onto` vocabulary entry is also checked by
@@ -486,7 +487,8 @@ as Python's did.
 | --- | --- |
 | `index.js` | Public API |
 | `views.js` | `ViewOperator`, planning through hexa's `SelectionRequest`, evidence walks and projection |
-| `requests.js` | Read request templates filled into `RequestSend` requests and provenance tokens |
+| `requests.js` | Read and operation request templates filled into `RequestSend` requests, and provenance tokens |
+| `changes.js`, `writing.js` | `SourceOperator` for direct source changes (spec-10); request bodies written from body bindings, with originals |
 | `stages.js` | Named stages, program functions and `ClaimsBuilder`, shared by binding and mapping runs |
 | `binding.js`, `mapping.js` | Binding stages and claim emission; mapping unfold, variants and emission |
 | `observations.js`, `print.js` | Merge and reconcile logs; `.obs` text |
@@ -1061,12 +1063,55 @@ The default spelling is `<S><T>` with the short type names, plus `_Name` for a
 named scope. If those spellings collide in a program, the ID also encodes the
 full source and target paths and the scope name. Claim handles are unchanged.
 
-This version supports contextual facets, `key=A` and `key=A from=Ns` policies,
-and mappings without a referential (source-qualified handles). Minted handles,
-composite and alternate keys and registry lookups are [deferred](#deferred);
-policies needing them fail to compile with `Mapping.PolicyUnsupported`.
+This version supports contextual facets, scalar and composite key policies with optional `from=Ns`,
+and mappings without a referential (source-qualified handles). Minted handles and
+alternate keys require a host [IdentityResolve](#identityresolve) operation.
+For a composite key, project each part separately. Resolve references
+through the corresponding target scope before deriving the dependent
+handle. A source-qualified fallback is never a canonical provider key.
+The key dependency order affects handle resolution only and preserves
+the order of emitted records. See [composite keys](spec-05-identities.md#composite-keys).
 No new hexa construct is needed: unfolding, metadata
 and fan-out are onto code around ordinary projections.
+
+### IdentityResolve
+
+During HandlesResolve, each selected row of a minted or alternate-key
+policy asks the host for a handle. A read with no such policies requires
+no extra host operation. Skip inactive rows. For a reference with no
+existence claim, look up existing registrations without allocating.
+
+The request names the `namespace` of the referential, policy `type`,
+source-qualified `source` handle, optional derived `primary` handle,
+`minted` flag, known scalar `keys` by alternate attribute and `lookupOnly`.
+Apply the [spec-05 precedence](spec-05-identities.md#producing-handles).
+Return `handle` and whether a new source `alias` was registered.
+Report conflicting matches as `conflict` without allocating or registering
+any part of that row. Omit that row, report an identity conflict, and
+hold a strict run for approval. Existing registrations remain in force.
+Return the source handle when no match and no allocation apply.
+
+A host opens one isolated draft per run, seeded by the registry and the
+retained high-water marks. A new minted type starts with an explicit zero.
+When accepting the log, atomically publish its draft and counters against
+the snapshot version used for the run. If the version changed, discard
+the draft and re-run. Failed, dry and pending runs publish nothing.
+Replaying a journal consumes recorded answers without allocating.
+Emit each new alias once as a spec-02 identity link at the run time with
+`by=ref:<namespace>`. Registration is scoped to a referential.
+
+A Python host can use `IdentityResolver.fromLog(ontology, ref, log)`
+with the complete retained history, or `IdentityResolver(ref, registry,
+highWater)` for a snapshot with durable counters. A draft's `snapshot()`
+is a provisional index. Rebuild from the accepted log after withdrawals or
+replacements so that retired key claims leave the index.
+
+A mapping re-run reports `implicitCounts` by type and `implicitWarnings`
+with the handle, type, earliest surviving reference time and configured
+age. Apply years and months first, clamping to the destination month's
+last day. Then add weeks, days and elapsed time. The exact limit does
+not warn. Use the nearest type setting, otherwise the operator's
+`implicitAge` (default `P7D`).
 
 ### Reach
 
@@ -1152,6 +1197,9 @@ different contexts are never merged or treated as a conflict with one another.
 `HandlesResolve` gives every scope instance its target handle before unfolding,
 since references need the targets of the instances they point to.
 
+- Minted and alternate-key policies use [IdentityResolve](#identityresolve).
+  A source restriction limits primary derivation only. Other sources can
+  still match a registered alternate key or source alias.
 - When `T`'s policy derives the handle from a key `A` (with `from`, only when
   the mapping's `From` is that namespace), the handle template is
   `Onto.KeyedHandle("<T>", <expression of the line assigning A>, $Map.Root.Scope,
@@ -1159,10 +1207,12 @@ since references need the targets of the instances they point to.
   that line reads. An instance without a value for `A` keeps its
   source-qualified handle (spec-05 [Producing handles](spec-05-identities.md#producing-handles),
   step 4): it is not a gap.
+- For a composite key use the [ordered parts](spec-05-identities.md#composite-keys)
+  after resolving its dependencies. Missing parts use the source-qualified fallback.
 - Otherwise the handle is source-qualified:
   `Onto.SourceHandle("<T>", $Map.Root.Scope, $Map.Root.Handle, "<S>")`, which
   encodes `<scope>/<S>/<key>` with the source type and the source handle's key, as spec-04 specifies.
-- A key line whose expression reads a reference's target cannot be resolved
+- A scalar key line whose expression reads a reference's target cannot be resolved
   before the targets exist: it fails to compile with `Mapping.KeyReference`.
 - Multiple active assignments to a referential key fail to compile with
   `Mapping.PolicyUnsupported`, even when their conditions are exclusive.
@@ -1514,9 +1564,6 @@ after reading the spec-04 feed:
   must preserve `ticker` needs one scope line per spelling, with `{when}`.
 
 ## Deferred
-
-1. **Registry-backed identities** (spec-05): minted handles, composite and alternate keys and
-   alias lookups, through a host operation `IdentityResolve` in `HandlesResolve`.
 
 Index steps before `[*]` in scope paths, once deferred here, are read as a
 selector level of their own ([Selector](#selector)).

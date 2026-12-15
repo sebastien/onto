@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from decimal import Decimal, DecimalException, InvalidOperation
 from fractions import Fraction
@@ -36,9 +36,10 @@ from ...ontology.model import Decl, Model, ResolvedType, ViewInput, ViewLine, Vi
 from ...ontology.rooted import Field, Hop, RootedView, fieldFor, memberMatches, viewFields, viewLinks
 from ...text import FormatError, isName, isPath
 from .catalogue import (
-	RANGE_OPERATORS, RANGE_TYPES, ListDirection, ListFilter, ListPage, ListRead, ListSearch, ListSort, ViewRead, followedLinks, planReadSteps, readLink, readSelection,
-	sourceKey,
+	RANGE_OPERATORS, RANGE_TYPES, ListDirection, ListFilter, ListPage, ListRead, ListSearch, ListSort, Operation, OperationCatalogue, ViewRead, followedLinks,
+	planReadSteps, readLink, readSelection, sourceKey,
 )
+from .changes import SourceChange
 from .compiler import SELF, MappingCompiler, isMulti
 from .operations import HexaBindingOperator, HexaMappingOperator
 from .requests import checkListRequest, checkRequest, listRequestFor, requestFor, requestSource, requestTemplate
@@ -296,7 +297,7 @@ class HexaViewOperator:
 	"""
 
 	def __init__(self, mapper: HexaMappingOperator, mapping: Mapping, reads: dict[str, ViewRead], access, operations: dict | None = None,
-		lists: dict[str, ListRead] | None = None):
+		lists: dict[str, ListRead] | None = None, writes: dict[str, Operation] | None = None):
 		self.source, self.target = mapper.fromOntology, mapper.toOntology
 		self.sourceModel, self.targetModel = Model(self.source), Model(self.target)
 		# NOTE: List reads join the catalogue, keyed by their rows' key, for the list views whose parameter names it.
@@ -329,6 +330,7 @@ class HexaViewOperator:
 		self.linesByRelation: dict | None = None
 		self.fieldLinesCache, self.lineFactsCache, self.lineReferenceCache, self.lineOriginsCache = {}, {}, {}, {}
 		self.binder = HexaBindingOperator(self.source, mode=mapper.mode, libraries=mapper.libraries, implementations=mapper.implementations, ontologies=mapper.ontologies)
+		self.writes = OperationCatalogue(self.binder, reads, writes or {})
 		self.footprints, self.programs = {}, {}
 		for step, read in reads.items():
 			# NOTE: A binding on a specialisation also supplies inherited mapping slots.
@@ -374,6 +376,10 @@ class HexaViewOperator:
 				table["sort"] = parameter
 				if item.default is not None:
 					table["sortDefault"] = item.spellings[item.default]
+					if item.defaultDirection != "asc":
+						table["sortDefaultDirection"] = item.defaultDirection
+				if item.sourceFields:
+					table["sourceSorts"] = {attr: item.spellings[attr] for attr in item.sourceFields}
 			elif isinstance(item, ListDirection):
 				table["direction"] = parameter
 			elif isinstance(item, ListSearch):
@@ -430,7 +436,13 @@ class HexaViewOperator:
 			if (not root or field.other) and len(groups) != 1:
 				continue
 			lines = [line for group in groups for line in group]
+			requires = {}
 			source, values = self.fieldSource(owner, lines)
+			if source is None and len(lines) == 1 and lines[0].when and not field.other:
+				source, values = self.fieldSource(owner, [replace(lines[0], when=None)])
+				requires = self.requiredFilters(read, owner, source, lines[0].when)
+				if not requires:
+					continue
 			if source is None or values == {}:
 				continue
 			spelling = spellings.get(key, key)
@@ -438,7 +450,7 @@ class HexaViewOperator:
 			filters = {}
 			for parameter, item in read.parameters.items():
 				if isinstance(item, ListFilter) and (item.of or read.rows) == owner and item.attr == source:
-					entry = {"parameter": parameter, **location}
+					entry = {"parameter": parameter, **location, **({"requires": requires} if requires else {})}
 					if values is not None:
 						if item.operator not in ("eq", "in"):
 							continue
@@ -466,7 +478,7 @@ class HexaViewOperator:
 						# NOTE: An endpoint comparing a date-time by day takes the day as the bound (DEC0045).
 						entry["bound"] = {"type": "Date"} if item.days else bound
 					filters[item.operator] = entry
-				elif root and not field.other and isinstance(item, ListSort) and source in item.spellings and values is None:
+				elif not requires and root and not field.other and isinstance(item, ListSort) and source in item.spellings and values is None:
 					table["sorts"][spelling] = item.spellings[source]
 			if values is not None and any(isinstance(sources, list) for sources in values.values()):
 				# NOTE: A target value standing for several source values filters by the list read's `in`; without one,
@@ -482,6 +494,37 @@ class HexaViewOperator:
 			if filters:
 				table["filters"][spelling] = filters
 		return table
+
+	def requiredFilters(self, read: ListRead, owner: str, source: str | None, condition: dict) -> dict:
+		"""Translate a conjunction of tests on other attributes to source filters, or refuse the whole line."""
+		if not source or "." in source:
+			return {}
+		slot = self.sourceModel.lookup(owner, source)
+		if slot is None or isMulti(self.sourceModel, slot):
+			return {}
+		required = {}
+		for test in condition.get("all", [condition]):
+			attr, values = pathText(test), testValues(test)
+			if not attr or "." in attr or attr == source or not values:
+				return {}
+			slot = self.sourceModel.lookup(owner, attr)
+			if slot is None or isMulti(self.sourceModel, slot):
+				return {}
+			kind = self.sourceModel.resolveType(slot.type, slot.ann)
+			if kind.kind != "vocab" and kind.builtin != "Text":
+				return {}
+			options = {item.operator: key for key, item in read.parameters.items()
+				if isinstance(item, ListFilter) and (item.of or read.rows) == owner and item.attr == attr}
+			if len(values) == 1 and "eq" in options:
+				key, value = options["eq"], values[0]
+			elif "in" in options:
+				key, value = options["in"], values
+			else:
+				return {}
+			if key in required:
+				return {}
+			required[key] = value
+		return required
 
 	def fieldSource(self, owner: str, lines: list[MappingLine]) -> tuple[str | None, dict | None]:
 		"""The source attribute a field's mapping lines read, and, unless one line passes its value unchanged, each target
@@ -552,6 +595,7 @@ class HexaViewOperator:
 		predicates = [] if filter is None else filter["and"] if isinstance(filter, dict) and set(filter) == {"and"} else [filter]
 		if not isinstance(predicates, list):
 			raise ValueError(f"{view}: and lists predicates")
+		requirements = []
 		for predicate in predicates:
 			if isinstance(predicate, dict) and set(predicate) == {"not"}:
 				# NOTE: A store-held predicate under `not` excludes the keys an index finds (spec-09 "Key queries").
@@ -570,6 +614,7 @@ class HexaViewOperator:
 			entry = table["filters"].get(field, {}).get(operator)
 			if entry is None:
 				raise ValueError(f"Session.Unfilterable: {view} cannot filter {field} by {operator}")
+			requirements.extend(entry.get("requires", {}).items())
 			parameter = entry["parameter"]
 			if parameter in parameters:
 				raise ValueError(f"Session.Unfilterable: {field} fills the same parameter more than once")
@@ -591,17 +636,32 @@ class HexaViewOperator:
 				sources = [source for item in items for source in (entry["values"][item] if isinstance(entry["values"][item], list) else [entry["values"][item]])]
 				value = list(dict.fromkeys(sources)) if listed else sources[0]
 			parameters[parameter] = value
+		for key, required in requirements:
+			actual = parameters.get(key, required)
+			if isinstance(required, list):
+				if not isinstance(actual, list):
+					raise ValueError(f"Session.Unfilterable: {key} expects a list")
+				parameters[key] = [v for v in actual if v in required]
+				empty |= not parameters[key]
+			elif actual != required:
+				empty = True
+			else:
+				parameters[key] = required
 		sort = query.get("sort") or []
 		if not isinstance(sort, list) or len(sort) > 1:
 			raise ValueError(f"Session.Unsortable: {view} sorts by one field")
 		if not sort and "sortDefault" in table:
 			parameters[table["sort"]] = table["sortDefault"]
 			if "direction" in table:
-				parameters[table["direction"]] = self.reads[table["read"]].parameters[table["direction"]].asc
+				parameters[table["direction"]] = getattr(self.reads[table["read"]].parameters[table["direction"]], table.get("sortDefaultDirection", "asc"))
 		for item in sort:
-			spelling = table["sorts"].get(item.get("field")) if isinstance(item, dict) else None
-			direction = item.get("direction", "asc") if isinstance(item, dict) else None
-			if spelling is None or direction not in ("asc", "desc"):
+			if not isinstance(item, dict) or ("field" in item) == ("source" in item):
+				raise ValueError(f"Session.Unsortable: {view} cannot sort by {item!r}")
+			names = table.get("sourceSorts", {}) if "source" in item else table["sorts"]
+			attr = item.get("source", item.get("field"))
+			spelling = names.get(attr) if isinstance(attr, str) else None
+			direction = item.get("direction", "asc")
+			if spelling is None or direction not in ("asc", "desc") or direction == "desc" and "direction" not in table:
 				raise ValueError(f"Session.Unsortable: {view} cannot sort by {item!r}")
 			parameters[table["sort"]] = spelling
 			if "direction" in table:
@@ -1050,6 +1110,13 @@ class HexaViewOperator:
 			ok = isinstance(value, str)
 		if not ok:
 			raise ValueError(f"{param.name} requires {t.builtin or t.path or 'a vocabulary value'} for {param.key}")
+
+	async def changeSource(self, change: dict, *, dryRun: bool = False) -> dict:
+		"""Plan or execute a direct source change using the host's effects."""
+		effects = dict(self.operations)
+		if callable(getattr(self.access, "fetch", None)):
+			effects["DocumentFetch"] = documentFetch(self.access.fetch)
+		return await SourceChange(self.writes, change, effects, self.readDocument).apply(dryRun)
 
 	async def plan(self, view: str, seed: dict, fields: list[str] | None = None) -> dict:
 		"""Plan the required reads for a view without fetching documents."""

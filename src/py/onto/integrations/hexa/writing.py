@@ -379,8 +379,16 @@ class Writer:
 					present, written = at(fragment["fields"], leaf.steps)
 					if not present:
 						continue
+					if V.isAbsent(written):
+						# A derived optional reference has no wire field when its source slot is absent.
+						_, container = at(fragment["fields"], leaf.steps[:-1])
+						del container[leaf.steps[-1]]
+						continue
 					if record is not None and leaf.key and comparable(record.get("values", {}).get(leaf.key)) == comparable(tree.get(leaf.key)):
-						found, raw = at(previous, pointerSteps(record["source"]) + suffix + leaf.steps)
+						if "raw" in record:
+							found, raw = leaf.key in record["raw"], record["raw"].get(leaf.key)
+						else:
+							found, raw = at(previous, pointerSteps(record["source"]) + suffix + leaf.steps)
 						if found:
 							setField(fragment["fields"], leaf.steps, deepcopy(raw))
 							originals[path] = originals.get(path, 0) + 1

@@ -15,7 +15,6 @@ from hexa.runtime import run  # noqa: E402
 from onto import (  # noqa: E402
 	Source, loadBinding, loadFunctions, loadMapping, loadOntology, observationsToJson, printObservationsState, reconcileObservations,
 )
-from onto.integrations.hexa.compiler import CompileError  # noqa: E402
 from onto.integrations.hexa import HexaViewOperator, ViewDocument, ViewRead  # noqa: E402
 from onto.integrations.hexa.operations import HexaBindingOperator, HexaMappingOperator, mappingCompile, mappingResult  # noqa: E402
 from onto.integrations.hexa.unfold import StateIndex, Unfolder, intersect  # noqa: E402
@@ -100,13 +99,12 @@ def test_handles_follow_the_referential_or_are_source_qualified():
 	assert result["value"]["correspondence"]["Issuer_C_2D17"] == "Company_Exchange_2FIssuer_2FC_2D17"
 
 
-def test_policies_needing_a_registry_are_unsupported():
+def test_a_minted_policy_compiles_with_the_identity_host_contract():
 	minted = loadReferential([FINANCE, EXCHANGE], [Source("m.ref", "@referential Minted rev=2026-11-10\n@use Finance as F\n\nF/Company minted\n")])
 	text = specExample("spec-04-mapping", 5).replace("referential=MarketIds", "referential=Minted")
 	mapping = loadMapping(EXCHANGE, FINANCE, Source("m", text), libraries=[MARKETS], referentials=[minted])
-	with pytest.raises(CompileError) as error:
-		HexaMappingOperator(EXCHANGE, FINANCE, referential=minted, libraries=[MARKETS]).compile(mapping)
-	assert str(error.value.code) == "Mapping.PolicyUnsupported"
+	program = HexaMappingOperator(EXCHANGE, FINANCE, referential=minted, libraries=[MARKETS]).compile(mapping)
+	assert any(plan.registry and plan.registry["minted"] for plan in program.plans)
 
 
 # -----------------------------------------------------------------------------

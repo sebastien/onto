@@ -579,7 +579,10 @@ def resolveMapping(fromOntology: Ontology, toOntology: Ontology, doc: MappingDoc
 			policy = policyFor(targetModel, referential, scope.target)
 			if policy is not None and not policy.minted:
 				assigned = {line.target for line in scope.lines if not line.candidate or mapping.header.get("candidates", False)}
-				if not assigned.intersection(policy.keys):
+				if policy.composite and not assigned.issuperset(policy.keys):
+					missing = [key for key in policy.keys if key not in assigned]
+					diag.error("key", f"Scope '{scope.target}' omits composite key parts: {', '.join(missing)}", scope.loc)
+				elif not assigned.intersection(policy.keys):
 					diag.error("key", f"Scope '{scope.target}' must assign a policy key: {', '.join(policy.keys)}", scope.loc)
 	mapping.diagnostics = diag.check()
 	return mapping

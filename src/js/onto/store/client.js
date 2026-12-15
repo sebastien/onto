@@ -33,6 +33,8 @@ export function storeClient({ base, fetch = globalThis.fetch, init = {} } = {}) 
 	}
 
 	return {
+		/** Merge a confirmed partition (`{requestId, absorbed, confirmed: true}`) into `partition`. */
+		merge: (partition, body) => call("POST", partitionPath(partition, "merge"), body),
 		/** Append a batch (`{requestId, observations, expect?, links?}`) to a partition. */
 		append: (partition, body) => call("POST", partitionPath(partition, "statements"), body),
 		/** The reconciled state of a selection of a partition (`{select?, include?, asOf?}`). */

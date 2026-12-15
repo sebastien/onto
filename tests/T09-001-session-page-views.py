@@ -232,4 +232,15 @@ def testASessionBundleCarriesTheStoreAndPageHints() -> None:
 	assert "derived" not in bundle["target"]["types"]["Finance/Person"]["attrs"]["DateOfBirth"]
 
 
+def testSessionBundleRetainsDirectWritesAlongsideTheStore():
+	from onto.integrations.hexa import Operation
+
+	host = operator(newStore())
+	remove = Operation("delete", "Crm/Contact", [], {"method": "DELETE", "path": "/contacts/{Id}"}, read="contact")
+	writable = type(host)(host.mapper, host.mapping, host.reads, host.access, host.bundle, host.scope, writes={"remove": remove})
+	bundle = sessionBundle(writable)
+	assert bundle["store"] == host.bundle
+	assert bundle["operations"][0]["name"] == "remove"
+
+
 # EOF

@@ -357,7 +357,7 @@ has:
   | --- | --- |
   | Filter | A source attribute of the row type (or a related type named by `of`) and an operator: `eq`, `in`, `exists`, `contains` for text the system matches in part, or `gt`, `gte`, `lt`, `lte` for dates, date-times and numbers. Use `days=True` when the endpoint compares a date-time by day |
   | Keys | The row type's key, to `include` or to `exclude`, with a maximum set size |
-  | Sort | The source attributes the endpoint sorts by, and their spellings, with the one it sorts by, ascending, when a query gives none, for an endpoint that requires a sort (DEC0038) |
+  | Sort | The source attributes the endpoint sorts by, and their spellings, with an optional default attribute and direction and optional source attributes exposed for explicit sorting (DEC0038) |
   | Direction | The values the endpoint takes for an ascending and a descending sort (DEC0038) |
   | Search | A text the endpoint matches across its rows as it does, such as names and numbers (DEC0038) |
   | Page | The page size, with the most rows the endpoint answers a page when it bounds them, and the page number with the number of the first page (`0` by default). A list view's page is no larger than either its limit hint or the endpoint's maximum |
@@ -406,8 +406,21 @@ fields:
   with `and`. A field without a value satisfies no bound.
 - **`search`.** A text the list read's search parameter takes, matched as the
   system matches it, not a predicate on a field.
-- **`sort`.** Fields with their directions (`asc` or `desc`). A list read takes
-  one sort field.
+- **`sort`.** A list read takes one sort item. Specify exactly one of
+  `field` (a mapped field) or `source` (a source attribute explicitly exposed
+  by the read). An explicit sort defaults to `direction: "asc"`. A descending
+  sort requires a direction parameter. Reject unsupported sorts with
+  `Session.Unsortable`.
+- **Source sorts.** A read may declare
+  `ListSort({"Created": "createdAt"}, default="Created", defaultDirection="desc", sourceFields=("Created",))`.
+  With no sort or an empty sort, use the default attribute and direction
+  (ascending unless specified). A descending default requires a default
+  attribute and a direction parameter. Every default and exposed name must
+  occur in the spelling table. Declaring a default alone never exposes it.
+  For example, `{"sort":[{"source":"Created"}]}` requests ascending creation
+  order even if the view omits Created. This grants no selection or filtering
+  of Created. The compiled table carries `sourceSorts` separately from
+  `sorts`, and `sortDefaultDirection` defaults to `asc` for older bundles.
 - **`page`.** A number, from 1, and a size.
 
 ```json
@@ -422,7 +435,7 @@ are the parameter's source type:
 | --- | --- |
 | A predicate on a system-held field | The list read's filter on the source attribute its mapping line reads, with the value reversed through the line (spec-04 Reversal), or through a value map to its source values (Source values, below). A line that does neither, or a missing filter, leaves the field unfilterable |
 | A predicate on a store-held field | A query of an index of the kind anchored at the root population, whose columns include the field. The matching anchors' keys fill the list read's `include` parameter, or `exclude` under `not`. Anchors of another origin are dropped, since they are no rows of that system |
-| `sort` | The list read's sort parameter, on a field whose line reads the attribute unchanged: a value map's line does not sort, since the system orders its own values. Sorting by store-held fields is deferred |
+| `sort` | The list read's sort parameter, on an explicitly exposed source attribute or a field whose line reads the attribute unchanged: a value map's line does not sort, since the system orders its own values. Sorting by store-held fields is deferred |
 | `page` | The list read's page parameters, within the view's limits ([Limits and pages](#limits-and-pages)) |
 
 - **Bounds.** A range bound uses the field's spec-02 observations encoding:
@@ -450,6 +463,22 @@ are the parameter's source type:
   The host reverses handles to source keys. An unrecognised handle is
   dropped from `in`; if no keys remain, or an `eq` handle has no source key,
   the result is an empty page without a request.
+
+- **Conditions on other attributes.** For one mapping line reading a
+  scalar attribute unchanged or through a single-valued map, a conjunction
+  of listed values on other single-valued text or vocabulary attributes of
+  the same row adds required filters. Each attribute must have an `eq`
+  parameter for one value or an `in` parameter for one or more values.
+  Prefer `eq` for one value. Otherwise the field remains unfilterable.
+  Presence tests, paths through references and disjunctions across fields
+  are unsupported. A conditional field never gains a sort from this rule.
+  The remaining line follows the ordinary reversal rules below.
+  For example, `Expiry <- Review {when=Structure:Fixed}` gives the range
+  entry `requires: {"rateType":"Fixed"}` when rateType tests Structure.
+  Apply requirements only for predicates using the entry. After compiling
+  explicit predicates, intersect required values per parameter with any
+  supplied values, independent of predicate order. A conflict gives an
+  empty page without a request. Multiple bounds may share a requirement.
 
 - **Source values.** A filter needs only the source values that give a
   target value, not a line that reverses: a field filled through a value map
@@ -500,7 +529,7 @@ are the parameter's source type:
   page parameters, so that runtimes compile queries alike.
 - **Refusals.** A predicate or sort on a field the view's queries cannot use
   fails the query, `Session.Unfilterable` or `Session.Unsortable`. Filling
-  the same request parameter more than once is `Session.Unfilterable`.
+  the same request parameter with multiple explicit predicates is `Session.Unfilterable`.
 - **One index.** The store predicates of one query use one index.
 - **Size.** An index answer larger than the keys parameter's limit fails the
   query, `Session.KeySetTooLarge`.

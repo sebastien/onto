@@ -128,6 +128,7 @@ class FunctionResult:
 	value: Any = None
 	reason: str | None = None
 	partial: bool = False
+	excluded: bool = False
 
 
 __all__ = [

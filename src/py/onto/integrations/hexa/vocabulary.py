@@ -151,10 +151,14 @@ def resultValue(results: list[FunctionResult], reason: AnyValue) -> AnyValue:
 	"""One application gives its value; several (collection arguments) give a set; any failure is a gap."""
 	if any(item.reason for item in results):
 		raise Gap(reason)
+	if len(results) == 1 and results[0].excluded:
+		return ABSENT_VALUE
 	if len(results) == 1 and not results[0].partial:
 		return results[0].value
 	members: dict[str, AnyValue] = {}
 	for item in results:
+		if item.excluded:
+			continue
 		members.setdefault(json.dumps(item.value, sort_keys=True), item.value)
 	return {"set": list(members.values()), **({"partial": True} if any(item.partial for item in results) else {})}
 

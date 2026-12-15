@@ -50,7 +50,7 @@ Contract
   contracts.Count
   contracts.Name
 """.lstrip())], [CRM])
-MAPPING = loadMapping(CRM, APP, Source("contracts.map", """
+MAPPING_TEXT = """
 @mapping Crm -> App
 Contract -> Contract
   Due <- Due
@@ -61,7 +61,8 @@ Contract -> Contract
   Terms <- Term
   Count <- Count
   Name <- Name
-""".lstrip()))
+""".lstrip()
+MAPPING = loadMapping(CRM, APP, Source("contracts.map", MAPPING_TEXT))
 BINDING = loadBinding(CRM, Source("contracts.bind", """
 @binding Crm format=json
 Contract <- rows[*] {id=id}
@@ -76,7 +77,7 @@ Contract <- rows[*] {id=id}
 """.lstrip()))
 
 
-def contracts(*, absent="omit", rateAbsent=None, extra=None, request=None):
+def contracts(*, mapping=MAPPING, absent="omit", rateAbsent=None, extra=None, request=None):
 	parameters = {"dueFrom": ListFilter("Due", "gte"), "dueUntil": ListFilter("Due", "lte"),
 		"capturedBefore": ListFilter("CapturedAt", "lt"),
 		"rateAbove": ListFilter("Ratio", "gt", spelling={"mode": "MoreThan", "value": "{value}"}, absent=rateAbsent),
@@ -87,13 +88,26 @@ def contracts(*, absent="omit", rateAbsent=None, extra=None, request=None):
 			"capturedBefore": "{capturedBefore}", "rate": "{rateAbove}", "term": "{termFrom}", "elapsed": "{elapsedFrom}", "count": "{countAbove}",
 			"page": "{page}", "size": "{size}", **(request or {})}},
 		parameters, total="count", absent=absent)
-	return HexaViewOperator(HexaMappingOperator(CRM, APP), MAPPING, {},
+	return HexaViewOperator(HexaMappingOperator(CRM, APP), mapping, {},
 		SimpleNamespace(rootHandle=lambda _input, value, _kind: value), lists={"contracts": read})
 
 
 def plan(operator, *predicates):
 	query = {"filter": {"and": list(predicates)}} if predicates else {}
 	return asyncio.run(operator.plan("Contracts", {"ids": query}))
+
+
+def testConditionalBoundsRequireTheMatchingRowType():
+	mapping = loadMapping(CRM, APP, Source("m", MAPPING_TEXT.replace("Due <- Due", "Due <- Due {when=Name:Fixed}")))
+	operator = contracts(mapping=mapping, extra={"kind": ListFilter("Name", "eq")}, request={"kind": "{kind}"})
+	start = {"field": "Contract.Due", "gte": "2026-12-01"}
+	end = {"field": "Contract.Due", "lte": "2026-12-31"}
+	assert plan(operator, start, end)["steps"][0]["body"]["kind"] == "Fixed"
+	assert "kind" not in plan(operator)["steps"][0]["body"]
+	for predicates in ([start, {"field": "Contract.Name", "eq": "Floating"}], [{"field": "Contract.Name", "eq": "Floating"}, start]):
+		assert operator.compileQuery("Contracts", {"filter": {"and": predicates}})["empty"]
+	with pytest.raises(ValueError, match="Unfilterable"):
+		plan(contracts(mapping=mapping), start)
 
 
 def testTwoDateBoundsFillTheSameRequestMember() -> None:

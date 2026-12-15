@@ -557,8 +557,12 @@ twice.
 
 `@map` has its [spec-01 meaning](spec-01-ontology.md#maps). In a mapping it is
 also a function: `AssetClassFromCode(Class)` returns the `To` value of the line
-whose `From` value matches; a value with no line is a gap. A **set-valued** map
-(spec-01: one that lists a value on several lines, or excludes one with
+whose `From` value matches. A value with no line is a gap. In a map
+declared `{single}`, an explicitly excluded argument returns absence, so
+a direct assignment emits no claim and reports no gap. Exclusions do not
+participate in inverse filters. Such a map is lossy under reversal.
+A **set-valued** map
+(spec-01: one that lists a value on several lines, or excludes one without `{single}` using
 `- Value`) returns a set: the `To` values of the lines matching its argument,
 or every member of a collection, an excluded value adding none. With
 `Both narrower Insurance`, `Both narrower Lending` and `- Other`, `Areas(Both)`
@@ -1329,7 +1333,7 @@ Errors (nothing is produced):
   receiving attribute, role or verb accepts;
 - a scope line without `id` (bindings);
 - an unknown `referential`, or a scope line whose target type has a `key`
-  policy but assigns none of its keys;
+  policy but assigns none of its keys, or omits a composite key part;
 - a `complete`, `retract` or `confirm` value outside its domain;
 - a `@fn` without examples, an `inverse` whose signature is not the reverse, or
   an example that does not round-trip through its inverse;

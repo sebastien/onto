@@ -279,8 +279,10 @@ export class FunctionEvaluator {
 			if (fn) {
 				const inputs = args.map((arg, index) => this.typed(arg, fn.args[index]));
 				result = this.typed(this.implementations[name](...inputs), fn.result);
-			} else if (map) result = this.mapValue(map, args[0]);
-			else result = builtin(name, args);
+			} else if (map) {
+				result = this.mapValue(map, args[0]);
+				if (result === null) return { value: null, reason: null, partial, excluded: true };
+			} else result = builtin(name, args);
 			return { value: clone(result), reason: null, partial };
 		} catch (error) {
 			return { value: null, reason: error?.message || String(error), partial };
@@ -298,6 +300,7 @@ export class FunctionEvaluator {
 			const key = valueKey(this.typed(member, map.from));
 			const lines = map.lines.filter(([from]) => valueKey(from) === key);
 			const values = new Map(lines.filter(([, to]) => to !== null).map(([, to]) => [valueKey(to), to]));
+			if (!map.setValued && lines.length === 1 && lines[0][1] === null) return null;
 			if (!lines.length || !map.setValued && values.size !== 1) throw new Error("Missing or ambiguous value map entry");
 			for (const [itemKey, to] of values) found.set(itemKey, to);
 		}

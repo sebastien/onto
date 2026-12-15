@@ -24,7 +24,7 @@ test-hexa:
 # The JavaScript runtime: its unit tests and a replay of every binding, mapping and view run the Python suite makes.
 test-js: node_modules/hexa
 	ONTO_CONFORMANCE=build/conformance.json PYTHONPATH="$(abspath $(HEXA_SRC)):$$PYTHONPATH" $(PYTEST) -q -p tests.conformance -o 'pythonpath=src/py'
-	bun test tests/js
+	PYTHONPATH="$(abspath $(HEXA_SRC)):$$PYTHONPATH" bun test tests/js
 
 # The JavaScript store on the Workers runtime, under Miniflare: needs miniflare 4 and esbuild on NODE_PATH.
 test-workers: node_modules/hexa

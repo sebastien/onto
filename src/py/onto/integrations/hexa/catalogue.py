@@ -1,8 +1,11 @@
-"""Module: integrations.hexa.catalogue — declared reads and the prerequisite graph a rooted view can use."""
+"""Module: integrations.hexa.catalogue — a host's declared reads and operations: the prerequisite graph a rooted view
+can use (spec-06) and the compiled source operations a change can choose from (spec-10)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from itertools import combinations
+from typing import TYPE_CHECKING
 
 from ...binding.model import Binding
 from ...conditions import conditionFromJson, parseCondition, testValues
@@ -10,6 +13,12 @@ from ...ontology.model import Model, ViewInput
 from ...ontology.rooted import Field, RootedView, fieldFor
 from ...text import annotation, isPath
 from .compiler import isMulti
+from .requests import RE_PLACEHOLDER, REQUEST_KEYS, templateStrings
+
+if TYPE_CHECKING:
+	from .model import BindingProgram
+	from .operations import HexaBindingOperator
+	from .writing import BindingWriteProgram
 
 # -----------------------------------------------------------------------------
 #
@@ -74,10 +83,12 @@ class ListKeys:
 @dataclass(slots=True, frozen=True)
 class ListSort:
 	"""The source attributes the endpoint sorts by, with its spelling of each; `default`, the attribute it sorts by,
-	ascending, when a query gives no sort, for an endpoint that requires one (DEC0038)."""
+	when a query gives no sort. Only sourceFields can be requested directly by source name."""
 
 	spellings: dict[str, str]
 	default: str | None = None
+	defaultDirection: str = "asc"
+	sourceFields: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -149,8 +160,15 @@ class ListRead:
 				owner = decl.path
 				parameters[name] = replace(parameter, of=owner)
 			attrs = [parameter.attr] if isinstance(parameter, ListFilter) else list(parameter.spellings) if isinstance(parameter, ListSort) else []
-			if isinstance(parameter, ListSort) and parameter.default is not None and parameter.default not in parameter.spellings:
-				raise ValueError(f"{name}: a list sort's default is one of its attributes")
+			if isinstance(parameter, ListSort):
+				if parameter.default is not None and parameter.default not in parameter.spellings:
+					raise ValueError(f"{name}: a list sort's default is one of its attributes")
+				if parameter.defaultDirection not in ("asc", "desc"):
+					raise ValueError(f"{name}: a sort direction is asc or desc")
+				if parameter.defaultDirection == "desc" and (parameter.default is None or not any(isinstance(p, ListDirection) for p in parameters.values())):
+					raise ValueError(f"{name}: a descending default requires an attribute and a direction parameter")
+				if isinstance(parameter.sourceFields, str) or any(attr not in parameter.spellings for attr in parameter.sourceFields):
+					raise ValueError(f"{name}: sourceFields must name declared sort attributes")
 			if isinstance(parameter, ListFilter) and parameter.operator not in LIST_OPERATORS:
 				raise ValueError(f"{name}: a list filter's operator is one of {', '.join(LIST_OPERATORS)}")
 			if isinstance(parameter, ListFilter) and parameter.absent not in (None, "omit", "null"):
@@ -180,6 +198,35 @@ class ListRead:
 		read = ListRead(self.rows, self.bindings, self.request, parameters, self.total, self.absent)
 		read.input = ViewInput("query", self.rows, key, many=True)
 		return read
+
+
+# NOTE: Source operations (spec-10 "Declaration"), declared beside the reads.
+
+
+@dataclass(slots=True)
+class Operation:
+	"""A host declaration alongside its reads. Arguments map names to defaults."""
+
+	effect: str
+	subject: str
+	body: list[Binding]
+	request: dict
+	read: str | None = None
+	arguments: dict = field(default_factory=dict)
+	response: list[Binding] = field(default_factory=list)
+	key: str | None = None
+	conflict: int | None = None
+
+
+@dataclass(slots=True)
+class CompiledOperation:
+	"""An operation's write and response programs, the subject `slots` its body writes and those its read leaves `unread`."""
+
+	declaration: Operation
+	body: list[BindingWriteProgram]
+	response: list[BindingProgram]
+	slots: set[str]
+	unread: set[str]
 
 
 # -----------------------------------------------------------------------------
@@ -302,7 +349,172 @@ def planReadSteps(model: Model, view: RootedView, reads: dict[str, ViewRead], li
 	return steps
 
 
-__all__ = ["LIST_OPERATORS", "ListDirection", "ListFilter", "ListKeys", "ListPage", "ListRead", "ListSearch", "ListSort", "ViewRead", "followedLinks", "planReadSteps",
-	"readLink", "readSelection"]
+def originalPaths(binding: Binding) -> dict:
+	"""Raw fields for a source slot with an unambiguous record scope and path."""
+	paths = {}
+	for scope in binding.scopes:
+		if sum(s.type == scope.type for s in binding.scopes) != 1:
+			continue
+		fields = paths.setdefault(scope.type, {})
+		for line in scope.lines:
+			expr = line.expr or {}
+			while "call" in expr and len(expr["args"]) == 1:
+				expr = expr["args"][0]
+			path = expr.get("path")
+			if line.target and path and all(isinstance(step, (str, int)) for step in path):
+				fields[line.target] = path
+	return paths
+
+
+def supplied(bindings: list[Binding], subject: str) -> set[tuple[str, str]]:
+	"""Source slots supplied by bindings that select the record."""
+	return {(scope.type, line.target) for binding in bindings if any(scope.type == subject for scope in binding.scopes)
+		for scope in binding.scopes for line in scope.lines if line.target}
+
+
+class OperationCatalogue:
+	"""Compile once, then choose operations in declaration order without invoking the host."""
+
+	def __init__(self, binder: HexaBindingOperator, reads: dict[str, ViewRead], declarations: dict[str, Operation]):
+		self.binder, self.reads = binder, reads
+		self.readPrograms = {}
+		self.model = Model(binder.ontology)
+		self.programs: dict[str, CompiledOperation] = {}
+		for name, op in declarations.items():
+			if not name or name in reads:
+				raise ValueError(f"operation.name: invalid or duplicate operation name '{name}'")
+			try:
+				self.programs[name] = self.compile(binder, reads, op)
+			except ValueError as error:
+				raise ValueError(f"{name}: {error}") from None
+
+	async def changeSource(self, change: dict, *, operations: dict, dryRun: bool = False) -> dict:
+		"""Plan or execute a direct source change with the host's `operations` effects (spec-10)."""
+		# NOTE: Imported here since `changes` builds on this catalogue.
+		from .changes import SourceChange
+
+		return await SourceChange(self, change, operations).apply(dryRun)
+
+	def compile(self, binder: HexaBindingOperator, reads: dict[str, ViewRead], op: Operation) -> CompiledOperation:
+		"""Check `op` against the source ontology and `reads`, compiling its body and response bindings."""
+		if op.effect not in ("create", "update", "delete"):
+			raise ValueError("operation.effect: expected create, update or delete")
+		subject = op.subject
+		owner = self.model.get(subject)
+		if not owner or owner.kind != "entity":
+			raise ValueError(f"operation.subject: unknown source entity {subject}")
+		attrs = self.model.entityAttrs(subject)
+		key = sourceKey(self.model, subject)
+		if not key:
+			raise ValueError(f"operation.key: {subject} needs a single key")
+		if op.conflict is not None and (type(op.conflict) is not int or not 400 <= op.conflict < 500):
+			raise ValueError("operation.conflict: expected a client error status")
+		create = op.effect == "create"
+		if not create:
+			read = reads.get(op.read)
+			if not isinstance(read, ViewRead) or read.input.many or read.input.key != f"{subject}.{key}":
+				raise ValueError(f"operation.read: expected a record read keyed by {subject}.{key}")
+			if op.key is not None or op.response:
+				raise ValueError("operation.effect: key and response belong to creates")
+		elif op.read is not None:
+			raise ValueError("operation.read: creates have no preparatory read")
+
+		request = op.request
+		if (not isinstance(request, dict) or set(request) - set(REQUEST_KEYS) or request.get("method") not in ("POST", "PUT", "PATCH", "DELETE")
+			or not isinstance(request.get("path"), str) or not request["path"].startswith("/") or not isinstance(request.get("api", ""), str)
+			or set(request.get("api", "")) & {"{", "}"}):
+			raise ValueError("operation.request: invalid write request template")
+		if not isinstance(op.arguments, dict) or "body" in op.arguments or attrs.keys() & op.arguments.keys():
+			raise ValueError("operation.arguments: arguments must be distinct from attributes and body")
+		names = []
+		for part in ("path", "query", "headers", "body"):
+			for text in templateStrings(request.get(part)):
+				names.extend(RE_PLACEHOLDER.findall(text))
+				if set(RE_PLACEHOLDER.sub("", text)) & {"{", "}"}:
+					raise ValueError("operation.request: malformed placeholder")
+		if op.arguments.keys() - set(names):
+			raise ValueError("operation.arguments: each argument needs a request placeholder")
+		unknown = set(names) - attrs.keys() - op.arguments.keys() - {"body"}
+		if unknown:
+			raise ValueError(f"operation.request: unknown placeholders {sorted(unknown)}")
+		if (not op.body and op.effect != "delete" or names.count("body") != int(bool(op.body))
+			or op.body and "{body}" not in templateStrings(request.get("body"))):
+			raise ValueError("operation.body: request must carry the declared body exactly once")
+
+		body = [binder.compileWrite(binding) for binding in op.body]
+		written = set()
+		for program in body:
+			if program.lossy:
+				raise ValueError(f"operation.body: lossy binding {program.lossy}")
+			roots = [scope.type for scope in program.scopes if scope.parent is None]
+			if roots != [subject]:
+				raise ValueError("operation.body: bind one subject and only its dependent rows")
+			written.update((scope.type, leaf.key) for scope in program.scopes for leaf in scope.leaves if leaf.key)
+		slots = {slot for kind, slot in written if kind == subject}
+		response = [binder.compile(binding) for binding in op.response]
+		unread = set()
+		if create:
+			if (subject, key) not in supplied(op.response, subject):
+				raise ValueError(f"operation.response: create must return {subject}.{key}")
+			if op.key is not None and (op.key not in attrs or op.key not in slots | set(names)):
+				raise ValueError("operation.key: request must carry the client key")
+			required = {name for name, attr in attrs.items() if (attr.card or self.model.defaultCard) == "1" and not attr.derived}
+			missing = required - {slot.partition(".")[0] for slot in slots} - {key} - set(names)
+			if missing:
+				raise ValueError(f"operation.required: missing {sorted(missing)}")
+		else:
+			if key not in slots and key not in RE_PLACEHOLDER.findall(request["path"]):
+				raise ValueError(f"operation.key: request path or body must carry {key}")
+			if op.read not in self.readPrograms:
+				self.readPrograms[op.read] = [binder.compile(binding) for binding in read.bindings]
+			available = supplied(read.bindings, subject) | {(subject, key)}
+			needed = written | {(subject, name) for name in names if name in attrs}
+			for kind, slot in needed - available:
+				if kind != subject:
+					raise ValueError(f"operation.unread: {kind}.{slot}")
+				unread.add(slot)
+		return CompiledOperation(op, body, response, slots - {key}, unread)
+
+	def choose(self, subject: str, effect: str, slots: list[str], operation: str | None = None) -> list[str]:
+		"""Minimum cover of an assignment, breaking ties by catalogue order."""
+		wanted = set(slots)
+		if len(wanted) != len(slots):
+			raise ValueError("operation.duplicate: duplicate assignment")
+		if self.model.get(subject) is None or any(self.model.lookupAttributePath(subject, slot) is None for slot in wanted):
+			raise ValueError("operation.unknown: unknown subject or slot")
+		if effect == "create" and operation is None:
+			raise ValueError("operation.name: name the creation operation")
+		if effect == "delete" and wanted or effect == "update" and not wanted:
+			raise ValueError("operation.effect: only updates require changed slots")
+		candidates = []
+		blocked = {}
+		covered = set()
+		for name, program in self.programs.items():
+			op = program.declaration
+			if (operation is not None and name != operation) or (op.subject, op.effect) != (subject, effect):
+				continue
+			if wanted and not wanted.intersection(program.slots):
+				continue
+			if program.unread - wanted:
+				for slot in wanted & program.slots:
+					blocked.setdefault(slot, set()).update(program.unread - wanted)
+				continue
+			candidates.append(name)
+			covered.update(program.slots)
+		missing = wanted - covered
+		if missing - blocked.keys():
+			raise ValueError(f"readonly: unsupported slots {sorted(missing - blocked.keys())}")
+		if missing:
+			needed = set().union(*(blocked[slot] for slot in missing))
+			raise ValueError(f"operation.unread: missing {sorted(needed)}")
+		for count in range(1, min(len(candidates), max(1, len(wanted))) + 1):
+			for choice in combinations(candidates, count):
+				if wanted.issubset(set().union(*(self.programs[name].slots for name in choice))):
+					return list(choice)
+		raise ValueError(f"readonly: no {effect} operation covers {subject} {sorted(wanted)}")
+
+
+__all__ = ["LIST_OPERATORS", "CompiledOperation", "ListDirection", "ListFilter", "ListKeys", "ListPage", "ListRead", "ListSearch", "ListSort", "Operation",
+	"OperationCatalogue", "ViewRead", "followedLinks", "originalPaths", "planReadSteps", "readLink", "readSelection", "sourceKey", "supplied"]
 
 # EOF

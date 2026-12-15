@@ -20,7 +20,9 @@ import { holds, isA, originOf, elementPath, unkeyedPath } from "./origins.js";
 //
 // -----------------------------------------------------------------------------
 
-const STAMPS = ["seq", "recorded", "principal", "requestId", "bundle", "retract"];
+const STAMPS = ["seq", "recorded", "principal", "requestId", "bundle", "retract", "origin"];
+// The author of the link a merge writes between two anchors; only the store writes as it (spec-08).
+const MERGE_AUTHOR = "store:merge";
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS partition (id INTEGER PRIMARY KEY CHECK(id = 1), scope TEXT NOT NULL, partition TEXT NOT NULL, kind TEXT NOT NULL,
 	anchor TEXT NOT NULL, generation INTEGER NOT NULL, head INTEGER NOT NULL, state TEXT NOT NULL);
@@ -28,6 +30,8 @@ CREATE TABLE IF NOT EXISTS entries (generation INTEGER NOT NULL, seq INTEGER NOT
 CREATE TABLE IF NOT EXISTS instances (generation INTEGER NOT NULL, handle TEXT NOT NULL, type TEXT NOT NULL, population TEXT, first INTEGER,
 	PRIMARY KEY (generation, handle));
 CREATE TABLE IF NOT EXISTS versions (generation INTEGER NOT NULL, slot TEXT NOT NULL, version INTEGER NOT NULL, PRIMARY KEY (generation, slot));
+CREATE TABLE IF NOT EXISTS outgoing (id INTEGER PRIMARY KEY CHECK(id=1), token TEXT, answer TEXT);
+CREATE TABLE IF NOT EXISTS merges (request TEXT PRIMARY KEY, principal TEXT, answer TEXT);
 CREATE TABLE IF NOT EXISTS retries (request TEXT PRIMARY KEY, digest TEXT NOT NULL, answer TEXT NOT NULL, recorded TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS reads (principal TEXT NOT NULL, selection TEXT NOT NULL, recorded TEXT NOT NULL);
 `;
@@ -131,6 +135,91 @@ export class PartitionStore {
 		return (statement.same ?? statement.distinct)[0];
 	}
 
+	// -- Merges ------------------------------------------------------------------
+
+	/** Freeze the source until the destination acknowledges the import. */
+	prepareMerge(key) {
+		const source = this.existing();
+		const [reservation] = rows(this.storage, "SELECT token, answer FROM outgoing");
+		if (reservation?.token === key && reservation.answer) return { answer: JSON.parse(reservation.answer) };
+		if (source.state !== "active") throw new StoreError(409, "lifecycle", `Partition '${this.id}' is ${source.state}`);
+		if (reservation && reservation.token !== key) throw new StoreError(409, "merge", "Merge in progress");
+		const members = rows(this.storage, "SELECT handle,type,population,first FROM instances WHERE generation=?", source.generation);
+		const entries = rows(this.storage, "SELECT kind,body FROM entries WHERE generation=? AND kind IN ('statement','link') ORDER BY seq", source.generation);
+		if (!reservation) this.storage.sql.exec("INSERT INTO outgoing VALUES (1,?,NULL)", key);
+		return { anchor: source.anchor, generation: source.generation, members, entries };
+	}
+
+	/** Release the source when the destination definitely refused the import. */
+	cancelMerge(key) {
+		this.storage.sql.exec("DELETE FROM outgoing WHERE token=? AND answer IS NULL", key);
+		return true;
+	}
+
+	/** The receipt of a merge already made with this request ID, or `null` when the destination can take it. */
+	checkMerge({ requestId, absorbed, principal }) {
+		const [row] = rows(this.storage, "SELECT principal,answer FROM merges WHERE request=?", requestId);
+		if (row && row.principal === principal && JSON.parse(row.answer).absorbed === absorbed) return JSON.parse(row.answer);
+		if (row || rows(this.storage, "SELECT request FROM retries WHERE request=?", requestId).length)
+			throw new StoreError(409, "request_reused", "This request ID was used for another operation");
+		const keep = this.existing();
+		if (keep.state !== "active") throw new StoreError(409, "lifecycle", `Partition '${this.id}' is ${keep.state}`);
+		if (rows(this.storage, "SELECT token FROM outgoing").length) throw new StoreError(409, "merge", "Merge in progress");
+		return null;
+	}
+
+	/** Import the source's members and entries, link the two anchors and keep the receipt: whole or not at all. */
+	importMerge(operation, source) {
+		const retry = this.checkMerge(operation);
+		if (retry) return retry;
+		const { absorbed, requestId, principal } = operation;
+		const keep = this.existing(), generation = keep.generation, start = keep.head + 1;
+		const exec = (sql, ...args) => this.storage.sql.exec(sql, ...args);
+		const stamp = { requestId, principal, recorded: timeText(this.clock()), bundle: this.bundle.revision };
+		return this.storage.transactionSync(() => {
+			for (const { handle, type, population, first } of source.members) {
+				if ((keep.types[handle] ?? type) !== type || (population && (keep.members[handle] ?? population) !== population))
+					throw new StoreError(409, "merge", "Incompatible partition members");
+				keep.types[handle] = type;
+				exec("INSERT INTO instances VALUES (?,?,?,?,?) ON CONFLICT DO UPDATE SET population=COALESCE(instances.population,excluded.population), first=COALESCE(instances.first,excluded.first)",
+					generation, handle, type, handle === source.anchor ? null : population, handle === source.anchor || !first ? null : keep.head + first);
+			}
+			for (const { kind, body } of source.entries) {
+				const entry = JSON.parse(body);
+				entry.origin ??= { partition: absorbed, generation: source.generation, seq: entry.seq };
+				entry.seq = ++keep.head;
+				exec("INSERT INTO entries VALUES (?,?,?,?)", generation, entry.seq, kind, canonical(entry));
+			}
+			const link = { ...stamp, seq: ++keep.head, same: [keep.anchor, source.anchor], by: MERGE_AUTHOR, src: this.bundle.edit };
+			exec("INSERT INTO entries VALUES (?,?,'statement',?)", generation, keep.head, canonical(link));
+			const statements = this.statements(keep);
+			if (!this.reconcile(keep, statements).claims.some(c => c.same && canonical(c.same) === canonical(link.same)))
+				throw new StoreError(409, "merge", "Incompatible anchor identities");
+			for (const [slot, [, version]] of this.slotVersions(statements))
+				exec("INSERT OR REPLACE INTO versions VALUES (?,?,?)", generation, slot, version);
+			exec("UPDATE partition SET head=?", keep.head);
+			const answer = { partition: this.id, absorbed, generation, from: start, head: keep.head, recorded: stamp.recorded };
+			exec("INSERT INTO merges VALUES (?,?,?)", requestId, principal, canonical(answer));
+			return answer;
+		});
+	}
+
+	/** Orphan the source once the destination holds its entries, keeping the answer for a retry. */
+	finishMerge(key, answer) {
+		const [row] = rows(this.storage, "SELECT answer FROM outgoing WHERE token=?", key);
+		if (!row) throw new StoreError(409, "merge", "Missing merge reservation");
+		if (row.answer) return JSON.parse(row.answer);
+		const source = this.existing(), { principal, requestId } = JSON.parse(key);
+		const record = { principal, requestId, recorded: answer.recorded, bundle: this.bundle.revision,
+			seq: source.head + 1, state: "orphaned", reason: "merged", survivor: answer.partition };
+		return this.storage.transactionSync(() => {
+			this.storage.sql.exec("INSERT INTO entries VALUES (?,?,'lifecycle',?)", source.generation, record.seq, canonical(record));
+			this.storage.sql.exec("UPDATE partition SET head=?,state='orphaned'", record.seq);
+			this.storage.sql.exec("UPDATE outgoing SET answer=?", canonical(answer));
+			return answer;
+		});
+	}
+
 	// -- Appends -----------------------------------------------------------------
 
 	/**
@@ -139,6 +228,9 @@ export class PartitionStore {
 	 */
 	append(principal, body, digest) {
 		const partition = this.load(), now = this.clock();
+		if (rows(this.storage, "SELECT request FROM merges WHERE request=?", body.requestId).length)
+			throw new StoreError(409, "request_reused", "This request ID was used for another operation");
+		if (rows(this.storage, "SELECT token FROM outgoing WHERE answer IS NULL").length) throw new StoreError(409, "merge", "Merge in progress");
 		const retry = this.retry(body.requestId, now);
 		if (retry) {
 			if (retry.digest !== digest) throw new StoreError(409, "request_reused", "This request ID was used for another batch");
@@ -151,6 +243,7 @@ export class PartitionStore {
 		const strip = ({ conflict, ...claim }) => claim;
 		const batch = [...observations.claims.map(claim => ({ ...strip(claim) })), ...observations.retractions.map(claim => ({ ...strip(claim), retract: true }))]
 			.map((item, index) => [item, index]).sort((a, b) => a[0].n - b[0].n || a[1] - b[1]).map(([item]) => item);
+		if (batch.some(item => item.by === MERGE_AUTHOR)) throw invalid("by", `Only the store may write as ${MERGE_AUTHOR}`);
 		if (batch.length > this.limits.statementsPerBatch) throw new StoreError(413, "too_large", `A batch holds at most ${this.limits.statementsPerBatch} statements`);
 		// NOTE: The kind types the anchor when no statement does, as validation does.
 		const types = { ...partition.types, [partition.anchor]: partition.types[partition.anchor] ?? this.root.type };
@@ -386,7 +479,16 @@ export class PartitionStore {
 	/** Each slot's identity and version: the `seq` of the latest statement that changed it. */
 	slotVersions(statements) {
 		const found = new Map();
-		for (const entry of statements) {
+		const aliases = new Map();
+		for (const entry of [...statements].reverse()) {
+			if (entry.by !== MERGE_AUTHOR || !entry.same) continue;
+			const [keep, old] = entry.same;
+			aliases.set(old, aliases.get(keep) ?? keep);
+		}
+		for (let entry of statements) {
+			if (aliases.has(entry.s)) entry = { ...entry, s: aliases.get(entry.s) };
+			if (aliases.size && entry.roles)
+				entry = { ...entry, roles: Object.fromEntries(Object.entries(entry.roles).map(([role, h]) => [role, aliases.get(h) ?? h])) };
 			const subject = this.subjectOf(entry);
 			if (entry.retract && entry.exists && !Object.hasOwn(entry, "p"))
 				for (const [key, [slot]] of found) if (JSON.parse(key)[0] === subject) found.set(key, [slot, entry.seq]);
@@ -436,6 +538,10 @@ export class PartitionStore {
 		if (!Number.isInteger(through) || through < 0 || through > partition.head) throw invalid("asOf", `asOf is a seq of the log, at most ${partition.head}`);
 		const statements = this.statements(partition, through);
 		const [subjects, cursors] = this.selection(partition, body.select, through);
+		if (partition.state === "orphaned" && through === partition.head && !include.includes("orphaned")) {
+			subjects.clear();
+			for (const key of Object.keys(cursors)) delete cursors[key];
+		}
 		const selected = item => {
 			const subject = this.subjectOf(item);
 			if (!subjects.has(subject)) return false;

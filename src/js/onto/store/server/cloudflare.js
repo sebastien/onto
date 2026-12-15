@@ -71,6 +71,11 @@ function remote(stub, identity) {
 		return body;
 	};
 	return {
+		prepareMerge: (...args) => call("prepareMerge", ...args),
+		checkMerge: (...args) => call("checkMerge", ...args),
+		cancelMerge: (...args) => call("cancelMerge", ...args),
+		importMerge: (...args) => call("importMerge", ...args),
+		finishMerge: (...args) => call("finishMerge", ...args),
 		append: (principal, body, digest) => call("append", principal, body, digest),
 		state: (principal, body) => call("state", principal, body),
 		log: (principal, after, limit) => call("log", principal, after, limit),
@@ -94,6 +99,33 @@ export function cloudflareStore({ bundle }) {
 			this.partition ??= new PartitionStore(this.ctx.storage, { bundle, validator, clock: Date.now, scope, id });
 			if (this.partition.scope !== scope || this.partition.id !== id) throw new StoreError(409, "identity_conflict", "The object holds another partition");
 			return this.partition;
+		}
+
+		async prepareMerge(identity, ...args) {
+			const result = outcome(() => this.engine(identity).prepareMerge(...args));
+			return result;
+		}
+
+		async checkMerge(identity, ...args) {
+			const result = outcome(() => this.engine(identity).checkMerge(...args));
+			return result;
+		}
+
+		async cancelMerge(identity, ...args) {
+			const result = outcome(() => this.engine(identity).cancelMerge(...args));
+			return result;
+		}
+
+		async importMerge(identity, ...args) {
+			const result = outcome(() => this.engine(identity).importMerge(...args));
+			await this.report();
+			return result;
+		}
+
+		async finishMerge(identity, ...args) {
+			const result = outcome(() => this.engine(identity).finishMerge(...args));
+			await this.report();
+			return result;
 		}
 
 		async append(identity, principal, body, digest) {

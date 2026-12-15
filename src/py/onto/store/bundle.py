@@ -99,7 +99,7 @@ def originsJson(model: Model, systems: list[tuple[dict[str, Any], Referential | 
 		for system, referential in systems:
 			policy = policyFor(model, referential, type) if referential is not None and system["name"] in producers else None
 			if policy is not None and policy.keys and not policy.minted:
-				entry["policy"] = {"keys": list(policy.keys), **({"from": policy.fromNamespace} if policy.fromNamespace else {})}
+				entry["policy"] = {"parts" if policy.composite else "keys": list(policy.keys), **({"from": policy.fromNamespace} if policy.fromNamespace else {})}
 				break
 		origins[type] = entry
 	return origins

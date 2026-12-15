@@ -24,6 +24,8 @@ def checkPolicyShape(policy: Policy) -> None:
 		raise ValueError("A policy must name an instance type")
 	if any(not isinstance(key, str) or not isName(key) for key in policy.keys) or len(set(policy.keys)) != len(policy.keys):
 		raise ValueError("Policy keys must be distinct attribute names")
+	if policy.composite and (policy.minted or len(policy.keys) < 2):
+		raise ValueError("A composite key requires at least two parts and cannot be minted")
 	if type(policy.minted) is not bool:
 		raise ValueError("minted must be a flag")
 	if policy.fromNamespace is not None and (not isPath(policy.fromNamespace) or policy.minted or not policy.keys):
@@ -52,8 +54,13 @@ def readReferentialJson(data: Any) -> Referential:
 		raise ValueError("policies must be an array")
 	ref = Referential(namespace, dict(header), dict(uses))
 	for item in value["policies"]:
-		item = jsonObject(item, ("type",), ("keys", "minted", "from", "implicit", "doc"))
+		item = jsonObject(item, ("type",), ("keys", "parts", "minted", "from", "implicit", "doc"))
 		policy = Policy(jsonString(item["type"], isPath), doc=readDoc(item))
+		if "parts" in item:
+			if "keys" in item or not isinstance(item["parts"], list):
+				raise ValueError("parts must be an array instead of keys")
+			policy.composite = True
+			policy.keys = [jsonString(key, isName) for key in item["parts"]]
 		if "keys" in item:
 			if not isinstance(item["keys"], list) or not item["keys"]:
 				raise ValueError("keys must be a nonempty array")
@@ -124,7 +131,8 @@ def parseReferential(sources: list[Source]) -> Referential:
 					if key == "minted" and not separator:
 						policy.minted = True
 					elif key == "key" and separator and value:
-						policy.keys = value.split(",")
+						policy.composite = "+" in value
+						policy.keys = value.split("+" if policy.composite else ",")
 					elif key == "from" and separator and isPath(value):
 						policy.fromNamespace = value
 					elif key == "implicit" and separator and value:

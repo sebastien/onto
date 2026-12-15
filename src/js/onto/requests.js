@@ -81,6 +81,22 @@ export function requestFor(read, value) {
 		[key, key === "path" ? path : ["method", "api"].includes(key) ? item : templateFill(item, read.input.name, value)]));
 }
 
+/** A write template substitutes each value once. Inserted strings are never parsed as placeholders. */
+export function writeRequest(template, values) {
+	const keys = [...template.path.matchAll(RE_PLACEHOLDER)].map(match => match[1]);
+	const literals = template.path.split(/\{[A-Za-z_][A-Za-z0-9_]*\}/g);
+	const request = { ...template };
+	for (const name of keys) if (!Object.hasOwn(values, name)) throw new Error("operation.unread: " + name);
+	request.path = p(Object.assign([...literals], { raw: literals }), ...keys.map(name => values[name]));
+	for (const part of ["query", "headers", "body"]) {
+		if (!Object.hasOwn(template, part)) continue;
+		for (const [, key] of JSON.stringify(template[part]).matchAll(RE_PLACEHOLDER))
+			if (!Object.hasOwn(values, key)) throw new Error("operation.unread: " + key);
+		request[part] = templateFillMany(template[part], values, "null", {});
+	}
+	return request;
+}
+
 /** A list read's `RequestSend` request for its parameters' values, leaving out what no value fills. */
 export function listRequestFor(read, values) {
 	const parameters = read.list?.parameters ?? {};

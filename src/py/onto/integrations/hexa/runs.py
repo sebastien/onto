@@ -8,6 +8,10 @@ a log written for the host maps them to its own aliases.
 
 from __future__ import annotations
 
+from calendar import monthrange
+from datetime import date
+from fractions import Fraction
+import re
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any as AnyValue
@@ -16,8 +20,9 @@ from hexa.combinators import lift, pipe, stage
 from hexa.shapes import Failure
 
 from ...formats.operations import formatsUpdate
-from ...observations.model import claimSlot, timestampValue
-from ...observations.operations import observationsFromJson, reconcileObservations
+from ...observations.model import claimSlot, referenceHandles, timestampValue
+from ...observations.operations import mergeObservationLogs, observationsFromJson, reconcileObservations
+from ...referential.operations import implicitFor
 from ...ontology.model import Model, Ontology
 from .stages import namedStage
 from .vocabulary import BindingCodes
@@ -30,6 +35,8 @@ from .vocabulary import BindingCodes
 
 
 IGNORED = ("n", "at", "src", "conflict")
+# The age after which an implicit instance is reported, unless its policy gives one (spec-05).
+IMPLICIT_AGE = "P7D"
 
 
 @dataclass(slots=True)
@@ -43,6 +50,8 @@ class RunSettings:
 	retract: str = "20%"
 	confirm: int = 1
 	formats: AnyValue = None
+	referential: AnyValue = None
+	implicitAge: str = IMPLICIT_AGE
 
 
 # -----------------------------------------------------------------------------
@@ -97,6 +106,23 @@ def subjects(claim: dict) -> set[str]:
 	return set(claim.get("roles", {}).values())
 
 
+def olderThan(first: str, now: str, duration: str) -> bool:
+	"""Add calendar years and months, clamping to the last day, then exact elapsed seconds."""
+	if duration == "never":
+		return False
+	calendar, _, clock = duration.partition("T")
+	units = {unit: int(n) for n, unit in re.findall(r"(\d+)([YMWD])", calendar)}
+	start = date.fromisoformat(first[:10])
+	year, month = divmod(start.month - 1 + units.get("M", 0), 12)
+	year += start.year + units.get("Y", 0)
+	if year > 9999:
+		return False
+	end = date(year, month + 1, min(start.day, monthrange(year, month + 1)[1]))
+	days = (end - start).days + 7 * units.get("W", 0) + units.get("D", 0)
+	seconds = sum(Fraction(n) * {"H": 3600, "M": 60, "S": 1}[unit] for n, unit in re.findall(r"(\d+(?:\.\d+)?)([HMS])", clock))
+	return timestampValue(now) > timestampValue(first) + days * 86400 + seconds
+
+
 def percentage(text: str) -> float:
 	return float(str(text).rstrip("%")) / 100
 
@@ -118,7 +144,7 @@ class Rerun:
 	def previousState(self, log: dict) -> tuple[list[dict], dict[str, str]]:
 		"""The previous output reconciled into its state, with its source aliases."""
 		state = reconcileObservations(self.settings.ontology, observationsFromJson(self.settings.ontology, log, mode="lenient"), mode="lenient")
-		return [tokenized(claim, log.get("sources", {})) for claim in state.claims], log.get("sources", {})
+		return [tokenized(claim, log.get("sources", {})) for claim in state.claims if "same" not in claim and "distinct" not in claim], log.get("sources", {})
 
 	def compose(self, run: dict) -> dict:
 		"""`RetractionsCompose`: per source, new or changed claims and the retractions of absent slots."""
@@ -131,8 +157,8 @@ class Rerun:
 		olderSources: set[str] = set()
 		safeguards: list[str] = []
 		strict = settings.mode == "strict"
-		noRetractions = settings.complete == "none"
-		if settings.complete == "document" and value["documents"] and not any(document["records"] for document in value["documents"]):
+		noRetractions = settings.complete == "none" or bool(value.get("identityConflicts"))
+		if not value.get("identityConflicts") and settings.complete == "document" and value["documents"] and not any(document["records"] for document in value["documents"]):
 			if strict:
 				raise Failure(Failure.Contract, BindingCodes.InputEmpty)
 			safeguards.append(str(BindingCodes.InputEmpty))
@@ -263,6 +289,31 @@ class Rerun:
 					held.append({"retraction": earlier["retraction"] if earlier else item, "confirmations": confirmations, "src": src})
 		return {**run, "admitted": admitted, "held": held, "confirmed": confirmed, "lapsed": lapsed}
 
+	def implicitReport(self, previous: dict, log: dict, now: str) -> dict:
+		"""Measure references in the resulting state, including facts unchanged by this run."""
+		ontology = self.settings.ontology
+		logs = [observationsFromJson(ontology, data, mode="lenient") for data in [*previous.values(), log] if data]
+		combined = mergeObservationLogs(ontology, logs)
+		state = reconcileObservations(ontology, observationsFromJson(ontology, combined, mode="lenient"), mode="lenient")
+		first = {}
+		for claim in state.claims:
+			if "at" not in claim:
+				continue
+			for handle in [claim.get("ctx"), *claim.get("roles", {}).values(), *referenceHandles(claim.get("v"))]:
+				if state.instances.get(handle, {}).get("implicit") and (handle not in first or timestampValue(claim["at"]) < timestampValue(first[handle])):
+					first[handle] = claim["at"]
+		counts, warnings = {}, []
+		for handle, item in sorted(state.instances.items()):
+			if not item.get("implicit"):
+				continue
+			path = item["type"]
+			counts[path] = counts.get(path, 0) + 1
+			ref = self.settings.referential
+			limit = (implicitFor(self.model, ref, path) if ref else None) or self.settings.implicitAge
+			if handle in first and olderThan(first[handle], now, limit):
+				warnings.append({"handle": handle, "type": path, "first": first[handle], "age": limit})
+		return {"implicitCounts": counts, "implicitWarnings": warnings}
+
 	def materialize(self, run: dict) -> dict:
 		"""`OutcomeMaterialize`: `Applied` with the log and held retractions, or `Pending` (strict) writing nothing."""
 		settings = self.settings
@@ -274,7 +325,9 @@ class Rerun:
 		safeguards = list(run["safeguards"])
 		if run["held"]:
 			safeguards.append("retract")
-		pending = settings.mode == "strict" and bool(run["held"] or changes)
+		if value.get("identityConflicts"):
+			safeguards.append("identity")
+		pending = settings.mode == "strict" and bool(run["held"] or changes or value.get("identityConflicts"))
 		# Retracted and held subjects keep their types, even when this run no longer mentions them.
 		known = run["output"]["instances"] | value["log"]["instances"]
 		mentioned = {handle for item in run["output"]["deleted"] + run["admitted"] + [entry["retraction"] for entry in run["held"]]
@@ -283,7 +336,9 @@ class Rerun:
 		log = outputLog(template, run["output"]["claims"], run["output"]["deleted"] + run["admitted"])
 		report = {"gaps": value["gaps"], "formats": value.get("formats", {}), "fields": value.get("fields"), "stale": value["stale"],
 			"held": run["held"], "confirmed": run["confirmed"], "lapsed": run["lapsed"], "safeguards": safeguards, "formatChanges": changes}
-		for key in ("mixed", "correspondence", "lossy"):
+		if "correspondence" in value and value["documents"]:
+			report.update(self.implicitReport(run["previous"], log, value["documents"][0]["at"]))
+		for key in ("mixed", "correspondence", "lossy", "identityConflicts"):
 			if key in value:
 				report[key] = value[key]
 		return {"status": "Pending" if pending else "Applied", "log": log, "held": run["held"], "lapsed": run["lapsed"], "report": report}
@@ -362,6 +417,6 @@ def approveLog(outcome: dict, token: str) -> dict:
 	return outputLog({**base, "sources": {}}, claims, retractions + held)
 
 
-__all__ = ["RunSettings", "Rerun", "runStages", "approveLog", "outputLog", "slotKey"]
+__all__ = ["IMPLICIT_AGE", "RunSettings", "Rerun", "runStages", "approveLog", "outputLog", "slotKey"]
 
 # EOF

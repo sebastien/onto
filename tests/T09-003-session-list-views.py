@@ -288,4 +288,31 @@ def testTheBundleCarriesTheListReadAndTheViewsQueryTable() -> None:
 	assert "list" not in bundle["views"]["ClientPage"]
 
 
+def testSourceSortOverridesDescendingDefaultWithoutSelectingTheAttribute() -> None:
+	sort = ListSort({"FamilyName": "familyName", "Id": "rowId"}, default="Id", defaultDirection="desc", sourceFields=("Id",))
+	read = ListRead(SEARCH.rows, SEARCH.bindings, SEARCH.request, {**SEARCH.parameters, "sort": sort}, SEARCH.total)
+	base, _, _ = lister()
+	operator = SessionViewOperator(base.mapper, base.mapping, {k: v for k, v in base.reads.items() if k != "search"},
+		base.access, BUNDLE, SCOPE, operations=base.operations, lists={"search": read})
+	for items, attr, order in [([], "rowId", "desc"), ([{"source": "Id"}], "rowId", "asc"), ([{"field": SURNAME}], "familyName", "asc")]:
+		params = operator.compileQuery("ClientList", {"sort": items})["parameters"]
+		assert (params["sort"], params["order"]) == (attr, order)
+	for item in [{"source": "FamilyName"}, {"source": "Id", "field": SURNAME}, {"field": "Id"}]:
+		with pytest.raises(ValueError, match="Session.Unsortable"):
+			operator.compileQuery("ClientList", {"sort": [item]})
+	assert operator.listQueries["ClientList"]["sourceSorts"] == {"Id": "rowId"}
+	assert sessionBundle(operator)["reads"]["search"]["list"]["parameters"]["sort"]["defaultDirection"] == "desc"
+
+
+@pytest.mark.parametrize("sort", [
+	ListSort({"Id": "rowId"}, defaultDirection="desc"),
+	ListSort({"Id": "rowId"}, default="Id", defaultDirection="desc"),
+	ListSort({"Id": "rowId"}, default="Id", defaultDirection="invalid"),
+	ListSort({"Id": "rowId"}, sourceFields=("BirthDate",)),
+])
+def testInvalidSourceSortIsRejectedAtCatalogueLoad(sort):
+	from onto.ontology.model import Model
+	with pytest.raises(ValueError, match="direction|descending|sourceFields"):
+		ListRead(SEARCH.rows, SEARCH.bindings, {"path": "/search", "query": {"sort": "{sort}"}}, {"sort": sort}).bound(Model(CRM))
+
 # EOF

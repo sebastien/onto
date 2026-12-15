@@ -216,6 +216,35 @@ Hosts declare operations beside reads (spec-06), each with:
 - **Tooling.** API descriptions that classify request fields, as written
   state, keys or arguments, give the drafts of body bindings and operations.
 
+### Compiling a host catalogue
+
+In Python, `OperationCatalogue(binder, reads, declarations)` takes a
+`HexaBindingOperator` for the source ontology, the named `ViewRead`s and
+the ordered dictionary of `Operation`s above. A `HexaViewOperator` takes
+these declarations as `writes=` and exposes the checked catalogue as
+`writes`. Its existing `operations=` supplies Hexa effects. Compilation
+performs no I/O. The host declarations need no session or reverse mapping.
+
+The catalogue compiles body bindings for writing and response bindings
+for reading. It rejects lossy bodies, unrelated row scopes, duplicate
+names across reads and writes, and request placeholders outside the
+subject attributes, declared arguments and `{body}`. The body placeholder
+stands for a complete value in the request body. A record read must be
+keyed by the subject's key. The first catalogue supports single-attribute
+record keys. Create responses must bind that key. A create's optional
+client-minted key is a separate concern from the returned record key.
+
+`catalogue.choose(subject, effect, slots, operation=None)` returns the
+ordered operation names covering the source attributes. An explicit name
+restricts the choice to that operation. For an update, a body attribute
+absent from its read must be supplied in the change. This check runs
+when the slots are known. A delete has no assigned slots. Creates require
+an explicit name for direct source changes. Failures raise `ValueError`
+with a diagnostic code, including `readonly` and `operation.unread`.
+Choosing operations neither executes requests nor establishes target
+writability. A view with writes exports as `onto.view-bundle/3`. A view
+without writes can still export as the read-only `onto.view-bundle/2`.
+
 ### Checks
 
 `onto check` checks a host's operations against its source ontology and reads:
@@ -240,6 +269,55 @@ is writable when:
 Retracting an instance needs a `delete`, or a presence-selected scope.
 Writability is computed when the bundle is compiled, and plans report it per
 field.
+
+## Changing source slots (DEC0047)
+
+A host that already knows the source record and slots can enter
+[planning](#planning) at step 2. For the contact correction above, the input
+after reversal is also a valid direct source change:
+
+```json
+{
+  "type": "Crm/Contact",
+  "subject": {"handle": "Contact_c_2D21"},
+  "effect": "update",
+  "operation": "contactUpdate",
+  "changes": [{"p": "BirthDate", "v": "1984-03-12", "was": "1984-03-02"}]
+}
+```
+
+- Resolve the subject in the named source type. For an existing record,
+  accept exactly one source handle or source key. A handle identifying a
+  target instance cannot stand in for the source record. A nested row needs
+  an unambiguous source handle. A parent key alone cannot identify a row.
+- Each changed slot carries its source value and the same seen-value
+  semantics as [change sets](#change-sets). Reject duplicate assignments
+  and unknown slots before sending any request. A create supplies initial
+  values without seen values and names its creation operation.
+- An explicit operation must match the subject, effect and changed slots.
+  Without one, apply the catalogue choice in step 3. An unsupported slot
+  is `readonly`. Only declared arguments can be supplied. The principal
+  and credentials come from the host.
+- The two entry paths share freshness checks, body preservation, read-back,
+  retry limits and [results](#results). Dry runs send no writes. The contact
+  example must produce the same request and per-slot outcome as its reversed
+  counterpart given the same original response. A stale birth date must
+  return `conflict` before any write.
+
+The Hexa integration exposes `await operator.changeSource(change, dryRun=False)`
+on a view operator, using the host's effects, or
+`await catalogue.changeSource(change, operations=effects, dryRun=False)`
+without a view or session. Existing subjects take exactly `{"key": value}`
+or `{"handle": handle}`. A nested row takes its own source handle only.
+Parent-qualified keys are unsupported. A create omits the subject.
+`arguments` overrides the chosen operations' declared defaults.
+
+The result lists `operations` in execution order. Each entry identifies its
+`operation`, assigned `slots` and `status`. A dry run returns `planned` and
+the inert `request` after freshness checks. A conflict gives `current`
+values. A confirmed create gives the returned `key`. Invalid inputs fail
+before transport. Host authorization applies to every read and write.
+Direct changes do not establish target writability.
 
 ## Changing system-held slots
 
@@ -347,6 +425,21 @@ Each statement gets the result of the operations its source changes went to:
   subjects they wrote, as for a notice (spec-09), and reruns what used them.
 
 ## Bundles and runtimes
+
+For direct changes without a session, Python's `operationBundle(catalogue)`
+exports `onto.operation-bundle/1`. Its `source`, `reads`, `bindings` and
+`operations` are the same members used in a view bundle with writes.
+Operations are an ordered array. Each carries its name, declaration,
+record key, type checks, source slot coverage, required unread slots,
+compiled write scopes and response binding IDs. Write scopes carry
+encoded Hexa shapes, templates, leaf paths and parent relationships.
+Preparatory reads identify original fields by binding and source slot.
+Credentials and host effects stay outside the bundle.
+
+In JavaScript, `new SourceOperator(bundle, {operations, access, implementations})`
+and `ViewOperator` expose `await operator.changeSource(change, {dryRun})`.
+Both follow the direct change protocol above. A view without declared
+writes rejects changes before making requests.
 
 - **Bundle.** The `onto.view-bundle/3` session bundle (spec-09) gains:
   - the reverse of each `@system` mapping, as a mapping program;

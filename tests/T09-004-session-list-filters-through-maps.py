@@ -201,17 +201,22 @@ def testAOneToOneMapKeepsOneSourceValueEach() -> None:
 	assert requests[-1]["body"]["plan"] == "Premium"
 
 
-def testFieldsWhoseValueTheSourceAttributeAloneDoesNotGiveDoNotFilter() -> None:
-	# NOTE: A literal overriding the map by another attribute's value, and a map line conditioned on another attribute.
-	for lines in ["\n  [Investor] {when=Plan}\n  Investor.RiskTolerance <- Tolerance(Plan)\n"
-			"  Investor.RiskTolerance <- \"High\" {when=FamilyName:Ngata}\n",
-		"\n  [Investor] {when=Plan}\n  Investor.RiskTolerance <- Tolerance(Plan) {when=FamilyName:Ngata}\n"]:
-		operator, requests = lister(lines=lines)
-		assert TOLERANCE not in operator.listQueries["ClientPlans"]["filters"]
-		with pytest.raises(ValueError, match="Session.Unfilterable"):
-			report(operator, {"filter": {"field": TOLERANCE, "eq": "High"}})
-		assert requests == []
+def testCrossAttributeLiteralOverrideDoesNotFilter() -> None:
+	lines = "\n  [Investor] {when=Plan}\n  Investor.RiskTolerance <- Tolerance(Plan)\n  Investor.RiskTolerance <- \"High\" {when=FamilyName:Ngata}\n"
+	operator, requests = lister(lines=lines)
+	assert TOLERANCE not in operator.listQueries["ClientPlans"]["filters"]
+	with pytest.raises(ValueError, match="Session.Unfilterable"):
+		report(operator, {"filter": {"field": TOLERANCE, "eq": "High"}})
+	assert requests == []
 
+
+def testConditionalMapRestrictsTheOtherAttributeBeforePaging() -> None:
+	operator, _ = lister(lines="\n  [Investor] {when=Plan}\n  Investor.RiskTolerance <- Tolerance(Plan) {when=FamilyName:Ngata}\n")
+	high = {"field": TOLERANCE, "eq": "High"}
+	for names, empty in [(["Ngata", "Smith"], False), (["Smith"], True)]:
+		result = operator.compileQuery("ClientPlans", {"filter": {"and": [high, {"field": "Person.Name.Surname", "in": names}]}})
+		assert bool(result.get("empty")) == empty
+		assert result["parameters"]["surnames"] == ([] if empty else ["Ngata"])
 
 
 def testAPlainLineWithLiteralsFiltersThroughItsAttributesVocabulary() -> None:

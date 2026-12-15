@@ -97,4 +97,33 @@ def test_set_valued_maps_print_round_trip_and_are_lossy_under_reversal():
 	_, lossy = mappingReverse(mapping, SOURCE, TARGET)
 	assert sorted(item.line for item in lossy) == ["AllAreas", "Areas"]
 
+
+
+SINGLE = """@mapping S -> T
+@map AreaOf Scope -> Area {single}
+  Mortgage exact Lending
+  Insurance exact Insurance
+  - Other
+
+Review -> Review
+  Area <- AreaOf(Scope)
+"""
+
+
+@pytest.mark.parametrize("scope,expected,gap", [("Mortgage", {"Area": "Lending"}, False), ("Other", {}, False), ("Both", {}, True)])
+def test_single_map_distinguishes_exclusions_from_gaps(scope, expected, gap):
+	claims, report = mapped(f"  Scope {scope}\n", SINGLE)
+	assert claims == expected
+	assert bool(report.gaps) == gap
+
+
+def test_single_map_rejects_multiple_counterparts_and_round_trips():
+	with pytest.raises(FormatError, match="single"):
+		loadMapping(SOURCE, TARGET, Source("bad.map", MAPPING.replace("-> Area", "-> Area {single}")))
+	mapping = loadMapping(SOURCE, TARGET, Source("m", SINGLE))
+	assert "{single}" in printMapping(mapping)
+	assert mappingToJson(mappingFromJson(SOURCE, TARGET, mappingToJson(mapping))) == mappingToJson(mapping)
+	_, lossy = mappingReverse(mapping, SOURCE, TARGET)
+	assert [item.line for item in lossy] == ["Area"]
+
 # EOF

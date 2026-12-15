@@ -835,6 +835,8 @@ class MappingScopeCompiler:
 		self.target = owner.targetModel
 		self.short = lastSegment(scope.source)
 		self.positions: dict[str, AnyValue] = {}
+		self.keyParts: list[str] = []
+		self.registry = None
 		self.lines: list[LineInfo] = []
 		self.roots: dict[str, AnyValue] = {}
 		self.when = self.compiledCondition(scope.when)
@@ -1111,7 +1113,7 @@ class MappingScopeCompiler:
 		return record | sections | ({"qualifiers": qualifiers} if qualifiers else {}) | {"source": Location}
 
 	def handleTemplate(self) -> dict[str, AnyValue]:
-		"""`{handle}`: derived from a single key line of `T`'s policy, else source-qualified."""
+		"""`{handle}`: project the key or ordered parts and retain the source-qualified fallback."""
 		if self.scope.into is not None:
 			actual = self.exprType(self.scope.into)
 			value = self.owner.correspond(self.expression(self.scope.into), actual.path, [self.scope.target])
@@ -1131,7 +1133,28 @@ class MappingScopeCompiler:
 			return {"handle": derive(V.SourceHandle, short, scope, optional(self.root("@handle")), self.scope.source)}
 		if self.scope.name:
 			raise CompileError(V.MappingCodes.PolicyUnsupported, "Named scopes currently require source-qualified identities")
-		key = policy.keys[0]
+		if policy.minted or (not policy.composite and len(policy.keys) > 1):
+			self.registry = {"namespace": self.owner.referential.namespace, "type": policy.type, "minted": policy.minted,
+				"alternates": policy.keys if policy.minted else policy.keys[1:]}
+			record = {"handle": derive(V.SourceHandle, lastSegment(policy.type), optional(self.root("@scope")), optional(self.root("@handle")), self.scope.source)}
+			for key in policy.keys:
+				if any(line.target == key and (not line.candidate or self.owner.mapping.header.get("candidates")) for line in self.scope.lines):
+					field = "alt" + key if key in self.registry["alternates"] else "primary"
+					if field != "primary" or policy.fromNamespace in (None, self.owner.mapping.fromNamespace):
+						record[field + "?"] = self.keyValue(key, False)
+			return record
+		if policy.composite:
+			record = {"handle": derive(V.SourceHandle, short, optional(self.root("@scope")), optional(self.root("@handle")), self.scope.source)}
+			for index, key in enumerate(policy.keys):
+				record[f"part{index}?"] = self.keyValue(key, True)
+			return record
+		value = self.keyValue(policy.keys[0], False)
+		record = {"handle": derive(V.KeyedHandle, short, value, optional(self.root("@scope")), optional(self.root("@handle")), self.scope.source)}
+		if self.owner.hasComposite:
+			record["primary?"] = value
+		return record
+
+	def keyValue(self, key: str, composite: bool) -> AnyValue:
 		candidates = self.owner.mapping.header.get("candidates") is True
 		lines = [line for line in self.scope.lines if line.target == key and (not line.candidate or candidates)]
 		if not lines:
@@ -1142,15 +1165,23 @@ class MappingScopeCompiler:
 			raise CompileError(V.MappingCodes.PolicyUnsupported, f"Exclusive assignments to referential key '{key}' are not supported")
 		line = lines[0]
 		actual = self.exprType(line.expr)
-		if actual is not None and actual.kind in ("entity", "relation"):
+		if not composite and actual is not None and actual.kind in ("entity", "relation"):
 			raise CompileError(V.MappingCodes.KeyReference, f"Key '{key}' reads a reference's target")
 		value = self.expression(line.expr)
 		attr = self.target.lookup(self.scope.target, key)
-		value = self.convert(value, actual, attr)
+		expected = self.target.resolveType(attr.type, attr.ann)
+		if composite and expected.kind in ("entity", "relation"):
+			target = correspondenceTarget(self.source, self.target, self.owner.mapping, actual.path, [expected.path]) if actual else None
+			if not target:
+				raise CompileError(V.MappingCodes.KeyReference, f"Key '{key}' needs a mapped reference")
+			self.keyParts.append("ref:" + target)
+		else:
+			value = self.convert(value, actual, attr)
+			if composite:
+				self.keyParts.append("vocab:" + expected.path if expected.kind == "vocab" else expected.builtin)
 		if line.when:
 			value = self.condition(self.compiledCondition(line.when), value)
-		# spec-05: a record without its key keeps a source-qualified handle; it never becomes a gap
-		return {"handle": derive(V.KeyedHandle, short, value, optional(self.root("@scope")), optional(self.root("@handle")), self.scope.source)}
+		return value
 
 	def shape(self) -> AnyValue:
 		"""Build the loose input shape from registered root and field slots."""
@@ -1191,6 +1222,7 @@ class MappingCompiler:
 		self.mapping = mapping
 		self.scopeIds = scopeProgramIds(mapping.scopes)
 		self.referential = referential
+		self.hasComposite = referential is not None and any(p.composite for p in referential.policies)
 		self.slots: dict[str, AnyValue] = {}
 		self.used: set[str] = set()
 		contexts = [fromOntology, toOntology] + list(ontologies or [])
@@ -1224,15 +1256,13 @@ class MappingCompiler:
 		return self.scopeIds[scope.key], scope.target
 
 	def policy(self, typePath: str) -> AnyValue:
-		"""`T`'s identity policy when it derives handles here; minted and alternate keys are deferred."""
+		"""Identity policy applicable to this source, including alternate lookups."""
 		if self.referential is None:
 			return None
 		found = policyFor(self.targetModel, self.referential, typePath)
 		if found is None:
 			return None
-		if found.minted or len(found.keys) != 1:
-			raise CompileError(V.MappingCodes.PolicyUnsupported, f"Policy of '{typePath}' needs a registry")
-		if found.fromNamespace and found.fromNamespace != self.mapping.fromNamespace:
+		if found.fromNamespace and found.fromNamespace != self.mapping.fromNamespace and (found.composite or len(found.keys) == 1):
 			return None
 		return found
 

@@ -592,9 +592,12 @@ Household -hasMember/memberOf-> Person 1:*
 - A value may have several counterparts (`Both narrower Insurance` and
   `Both narrower Lending`), or none: `- FromValue [-- doc]` records that it
   deliberately has no counterpart, and the value then has no other line. A map
-  with either is **set-valued**: as a function, it gives sets
+  with either is **set-valued** by default and gives sets
   ([spec-04](spec-04-mapping.md#mappings)).
-- Annotations: `rule` (e.g. a scalar conversion token), `status`, `src`, `check`.
+- A map declared with the flag `{single}` permits at most one counterpart
+  per source value. An explicit exclusion (`- FromValue`) supplies no value.
+  Reject multiple counterparts and any value attached to the flag.
+- Annotations: `single`, `rule` (e.g. a scalar conversion token), `status`, `src`, `check`.
 - In [mappings](spec-04-mapping.md#mappings), a map is also a function from
   `From` values to `To` values.
 
@@ -705,6 +708,7 @@ Keys, in normal-form order:
 | `history` | attribute | Flag: each value reached is dated; generates a change concept ([history](#history)) |
 | `one` | attribute | Name of an exclusive group: attributes or fields of one declaration sharing it hold at most one value ([exclusive groups](#exclusive-groups)) |
 | `deps` | derived attribute | `candidate`: dependencies are proposed, not confirmed |
+| `single` | map | At most one counterpart, even with explicit exclusions |
 | `rule` | derived attribute | Rule reference token, or `?`; a `Library/Function` path (or `Alias/Function` through `@use`) names a function of a [spec-04 library](spec-04-mapping.md#rules), checked when the library is loaded |
 | `src` | any | Provenance; overrides the inherited value |
 | `check` | any | Token naming an open question |
