@@ -12,10 +12,13 @@
  */
 
 import { claimSlot } from "./observations.js";
+import { commandControls } from "./commands.js";
 import { PopulationPages, SessionCache } from "./paging.js";
+import { bindStage } from "./transitions.js";
 import { StoreError } from "./store/errors.js";
 import { ORIGIN_SHARED, ORIGIN_STORE, elementPath, handleKey, holds, isA, originOf, related, unkeyedPath } from "./store/origins.js";
-import { encodeKey, referenceHandles, valueKey } from "./values.js";
+import { canonicalNumber, encodeKey, handleOf, jsonEqual, referenceHandles, valueKey } from "./values.js";
+import { conditionHolds } from "./vocabulary.js";
 import { Evidence, SESSION_BUNDLE_FORMAT, ViewOperator, ViewReadError, readWaves } from "./views.js";
 
 // -----------------------------------------------------------------------------
@@ -57,6 +60,13 @@ export class SessionViewOperator extends ViewOperator {
 		this.scope = scope;
 		this.system = bundle.source.namespace;
 		this.storeName = this.store.store;
+		this.qualifications = new Map();
+		this.controls = new Map();
+		for (const [name, view] of Object.entries(this.views))
+			if (view.controls) this.controls.set(name, commandControls(view.controls));
+		for (const view of Object.values(this.views)) for (const plan of Object.values(view.systemEdits ?? {})) {
+			if (plan.qualify) this.qualifications.set(plan, bindStage(plan.qualify));
+		}
 		this.kinds = Object.fromEntries(this.store.kinds.map(kind => [kind.kind, kind]));
 	}
 
@@ -359,6 +369,7 @@ export class Session {
 		const [result, state, outcomes] = await this.operator.runReads(view, seed, fields, { ...options, cache, depths });
 		this.report = this.operator.projectSession(result, state, outcomes);
 		Object.assign(this, { opened, cache, depths, continued: [], result, state, outcomes });
+		await this.resolveEdits();
 		return this.report;
 	}
 
@@ -430,7 +441,182 @@ export class Session {
 		}
 		operator.addStore(result, this.state, this.outcomes, step, partition.slice(partition.indexOf("/") + 1), read, answer);
 		this.report = operator.projectSession(result, this.state, this.outcomes);
+		await this.resolveEdits();
 		return this.report;
+	}
+
+	/** Resolve derived subjects against the same source row that supplied the opened selection.
+	 * A missing optional subject (e.g. a first occupation) still has a deterministic handle. */
+	async resolveEdits() {
+		const { report, operator, cache } = this, { access } = operator;
+		const view = operator.views[report.view];
+		this.context = view.contextRead ? cache.system.get(valueKey([view.contextRead, report.seed[view.input.name], null]))?.context : undefined;
+		this.edits = new Map();
+		if (!access.systemUpdate || !view.systemEdits && !view.rootUpdates) return;
+		const key = report.seed[view.input.name], source = handleOf(view.input.path, key);
+		const selected = new Map(Object.entries(operator.select(report.view, Object.keys(report.fields))).map(([k, v]) => [v, k]));
+		for (const [p, route] of Object.entries(view.rootUpdates ?? {})) {
+			const s = report.root.handle, field = selected.get(`${view.root}.${unkeyedPath(p)}`);
+			if (!field || operator.claimHolder({ s, p }, this.state.instances) !== operator.system) continue;
+			const facts = report.facts.filter(f => f.subject === s && f.field === field && elementPath(f.member ?? unkeyedPath(p)) === p);
+			if (facts.length <= 1 && facts.every(f => f.writable)) this.edits.set(route, { s, p, was: facts[0]?.value ?? null });
+		}
+		const rows = new Map();
+		const sourceRow = (read, id, handle) => {
+			const cacheKey = valueKey([read, id, null]), name = cacheKey + handle;
+			if (!rows.has(name)) {
+				const row = new Map();
+				for (const log of cache.system.get(cacheKey)?.logs ?? []) for (const claim of log.claims)
+					if (claim.s === handle && claim.p) row.set(claim.p, row.has(claim.p) ? undefined : claim.v);
+				rows.set(name, row);
+			}
+			return rows.get(name);
+		};
+		// One route may apply to several selected subjects. Never take a row index or an ID from a submitted claim.
+		function* targets() {
+			for (const [route, plan] of Object.entries(view.systemEdits ?? {})) {
+				const field = selected.get(plan.selection);
+				if (!field || access.canUpdate && !access.canUpdate(route, key, report.view)) continue;
+				const { linked } = plan;
+				if (!linked?.parameter) {
+					yield [route, plan, field, linked?.id];
+					continue;
+				}
+				const input = { path: linked.source, attr: "Id" };
+				for (const fact of report.facts) {
+					if (fact.field !== field || fact.path?.[0]?.from !== report.root.handle) continue;
+					const id = access.rootValue(input, fact.subject);
+					if (Number.isSafeInteger(id) && id > 0 && (!linked.id || linked.id === id)) yield [route, plan, field, id];
+				}
+			}
+		}
+		for (const [route, plan, field, relatedId] of targets()) {
+			const keys = { [view.input.name]: key, principal: access.principal };
+			if (plan.qualify) {
+				if (!this.context || plan.read !== view.contextRead) continue;
+				try {
+					await operator.qualifications.get(plan)({ view: this.context }, keys, () => ({}));
+				} catch { continue; }
+			}
+			if (plan.absent && (!selected.has(plan.absent) || report.facts.some(f => f.field === selected.get(plan.absent)))) continue;
+			// A missing store home for other keys does not invalidate this system-supplied key.
+			if (report.gaps.some(gap => gap.field === field && !(gap.reason === "Store.Unhomed" && plan.systemKey) ||
+				plan.absent && gap.field === selected.get(plan.absent))) continue;
+			const { linked, link } = plan;
+			let input = view.input, id = key, readKey = key;
+			if (linked) {
+				input = { path: linked.source, attr: "Id" };
+				id = relatedId;
+				if (linked.via) {
+					const parent = sourceRow(linked.rootRead, key, source).get(linked.via)?.ref;
+					if (!parent) continue;
+					readKey = Number(handleKey(parent, operator.reads[plan.read].input.path));
+					if (!Number.isSafeInteger(readKey) || readKey <= 0) continue;
+				}
+			}
+			const row = sourceRow(plan.read, readKey, handleOf(input.path, id)), raw = row.get(plan.slot);
+			if (!row.size) continue;
+			if (linked && (row.get(linked.parent)?.ref !== handleOf(operator.reads[plan.read].input.path, readKey) ||
+				row.get("Deleted") === true)) continue;
+			if (plan.present?.some(name => row.get(name) == null) || plan.without?.some(name => row.has(name)) ||
+				Object.entries(plan.requires ?? {}).some(([name, value]) => row.get(name) !== value)) continue;
+			if (row.has(plan.slot) && raw === undefined || plan.when && !conditionHolds(plan.when, path => row.get(path.join(".")))) continue;
+			const s = access.rootHandle(input, id, plan.target, plan.scopeName);
+			const p = plan.member, component = plan.component;
+			if (link) {
+				const refs = raw?.set ?? [raw], target = { path: link.source, attr: "Id" };
+				const subjects = alias => new Set(report.facts.filter(f => f.population === alias && f.path?.[0]?.from === s && !f.conflict)
+					.map(f => f.subject));
+				const current = subjects(link.population);
+				if (refs.length !== 1 || !refs[0]?.ref || current.size !== 1) continue;
+				const [was] = current, old = access.rootValue(target, was);
+				if (!old || refs[0].ref !== handleOf(link.source, old) || access.rootHandle(target, old, link.target) !== was) continue;
+				if (link.prefix && !report.facts.some(f => f.subject === was && f.field === field && f.value?.startsWith(link.prefix))) continue;
+				const choices = link.choices && subjects(link.candidates);
+				if (choices && (!choices.has(was) || choices.size < 2 || choices.size !== row.get(link.choices)?.set?.length ||
+					!row.get(link.choices).set.every(({ ref }) => {
+						const value = Number(handleKey(ref, link.source));
+						return Number.isSafeInteger(value) && value > 0 && choices.has(access.rootHandle(target, value, link.target));
+					}))) continue;
+				this.edits.set(route, { s, p, was, link: { input: target, target: link.target, choices } });
+				continue;
+			}
+			const facts = report.facts.filter(f => f.field === field && f.subject === s && elementPath(f.member ?? unkeyedPath(p)) === p);
+			if (plan.membership) {
+				const { source, target, ids } = plan.membership, current = keys[ids];
+				const handle = id => access.rootHandle({ path: source, attr: "Id" }, id, target);
+				const refs = new Set(referenceHandles(raw)), selected = new Set(facts.map(f => f.value?.ref));
+				if (!Array.isArray(raw?.set) || raw.set.length !== current.length || selected.size !== current.length ||
+					facts.length !== current.length || facts.some(f => f.conflict || f.holder !== operator.system) ||
+					current.some(id => !refs.has(handleOf(source, id)) || !selected.has(handle(id)))) continue;
+				const was = { set: current.map(id => ({ ref: handle(id) })) };
+				this.edits.set(route, { s, p, was, current, handle, membership: plan.membership, choices: [] });
+				continue;
+			}
+			if (facts.length > 1 || facts.some(f => f.conflict || f.holder !== operator.system ||
+				s !== report.root.handle && !f.path?.some(hop => hop.from === report.root.handle))) continue;
+			const was = component ? raw ?? null : facts[0]?.value ?? null;
+			let choices;
+			if (plan.sets) choices = plan.allowed.map(value => [value, { set: plan.sets[value] }]);
+			if (plan.reference) {
+				const { source, target } = plan.reference;
+				choices = plan.allowed.map(value => [value, { ref: access.rootHandle({ path: source, attr: "Id" }, Number(value), target) }]);
+			}
+			const current = choices ? choices.find(([, target]) => jsonEqual(was, target))?.[0] : raw;
+			if (choices && (current === undefined || (plan.reference
+				? raw?.ref !== handleOf(plan.reference.source, Number(current)) : raw !== current))) continue;
+			const reverse = Object.keys(plan.reverse).length ? plan.reverse : null;
+			if (reverse && was !== null && (!Object.hasOwn(reverse, was) || reverse[was] !== raw)) continue;
+			if (plan.required && was === null) continue;
+			if (!component && was === null && raw != null) continue;
+			const allowed = plan.allowed;
+			if (allowed && !allowed.some(value => value === (current ?? null) || plan.decimal && value != null && raw != null &&
+				canonicalNumber(value) === canonicalNumber(raw))) continue;
+			if (facts.length && !component) facts[0].writable = true;
+			const parameter = linked?.parameter;
+			this.edits.set(parameter ? `${route}:${id}` : route, { s, p, was, reverse, allowed, decimal: plan.decimal, ...(component && { component }),
+				...(parameter && { route, parameter, current, choices }),
+				...(linked && { record: { type: input.path, key: id } }) });
+		}
+	}
+
+	/** Use the same observed document as the view, including after a session refresh. */
+	controls() {
+		const { operator, report } = this;
+		const keys = operator.access.controlKeys?.(report.view);
+		return operator.controls.get(report.view)(this.context, keys && { ...report.seed, ...keys }, this.edits);
+	}
+
+	/** Bind one-reference changes to a host selector only when the editor opens. */
+	async membershipChoices(route) {
+		const edit = this.edits.get(route);
+		if (!edit?.membership) return [];
+		const options = await this.operator.access.selectChoices(edit.membership.selector);
+		if (new Set(options.map(item => item.value)).size !== options.length) throw Error("Duplicate member choice");
+		edit.choices = options.map(({ value }) => {
+			const id = Number(value);
+			if (!Number.isSafeInteger(id) || id <= 0 || String(id) !== value) throw Error("Invalid member identity");
+			const ref = edit.handle(id), current = edit.was.set;
+			return [value, { set: edit.current.includes(id) ? current.filter(item => item.ref !== ref) : [...current, { ref }] }];
+		});
+		return options.map(item => ({ ...item, included: edit.current.includes(Number(item.value)) }));
+	}
+
+	/** Translate a form's source choice into a target claim, keeping the observation from edit time. */
+	editClaim(observed, value) {
+		const { s, p, was, component, link, reverse } = observed;
+		let v = value;
+		if (observed.choices) {
+			v = observed.choices.find(([key]) => key === value)?.[1];
+			if (v === undefined) throw Error("Unsupported choice");
+		} else if (link) {
+			if (!Number.isSafeInteger(Number(value)) || Number(value) <= 0 || String(Number(value)) !== value) throw Error("Invalid linked identity");
+			v = this.operator.access.rootHandle(link.input, Number(value), link.target);
+		} else if (reverse && value !== null) {
+			v = Object.keys(reverse).find(key => reverse[key] === value);
+			if (v === undefined) throw Error("Unsupported choice");
+		}
+		return { s, p, was, v, ...(component && { component }) };
 	}
 
 	/**
@@ -548,17 +734,34 @@ export class Session {
 	 */
 	async updateRoot(edit) {
 		const { operator, report } = this, view = report && operator.views[report.view], update = operator.access.systemUpdate;
-		if (!update || edit.s !== report?.root.handle || typeof edit.p !== "string" || !Object.hasOwn(view.rootUpdates ?? {}, edit.p)
-			|| operator.claimHolder(edit, this.state.instances) !== operator.system) return null;
-		// NOTE: A report names its fields as they were selected: by population, or by type.
-		const path = unkeyedPath(edit.p), selected = Object.entries(operator.select(report.view, Object.keys(report.fields)));
-		const [field] = selected.find(([, key]) => key === `${view.root}.${path}`) ?? [];
-		if (!field || !Object.hasOwn(edit, "v") || !Object.hasOwn(edit, "was") || Object.keys(edit).some(key => !["s", "p", "was", "v"].includes(key)))
+		if (!update || !view || typeof edit.p !== "string") return null;
+		const found = [...this.edits].filter(([, item]) => item.s === edit.s && item.p === edit.p && item.component === edit.component);
+		if (found.length !== 1) return null;
+		const [name, { route = name, was, reverse, allowed, decimal, link, record, parameter, choices, membership, current }] = found[0];
+		if (!Object.hasOwn(edit, "was") || !Object.hasOwn(edit, "v") ||
+			Object.keys(edit).some(k => !["s", "p", "component", "was", "v"].includes(k)) ||
+			reverse && edit.v !== null && (typeof edit.v !== "string" || !Object.hasOwn(reverse, edit.v)))
 			return { result: "rejected", reason: "operation.change" };
-		const facts = report.facts.filter(fact => fact.subject === edit.s && fact.field === field && elementPath(fact.member ?? path) === edit.p);
-		if (facts.length > 1 || facts.some(fact => !fact.writable) || (facts[0]?.value ?? null) !== edit.was) return { result: "conflict" };
-		const key = report.seed[view.input.name], result = await update(view.rootUpdates[edit.p], key, edit.was, edit.v);
-		if (WRITTEN.includes(result.result)) await this.notice({ records: [{ type: view.input.path, key }] });
+		if (choices ? !jsonEqual(edit.was, was) : edit.was !== was) return { result: "conflict" };
+		const wire = value => {
+			if (choices) return choices.find(([, target]) => jsonEqual(value, target))?.[0];
+			if (link) {
+				if (typeof value !== "string" || link.choices && !link.choices.has(value)) return;
+				const id = operator.access.rootValue(link.input, value);
+				if (Number.isSafeInteger(id) && id > 0 && operator.access.rootHandle(link.input, id, link.target) === value) return String(id);
+				return;
+			}
+			if (decimal && value !== null) return typeof value === "string" && /^\d+(\.\d+)?$/.test(value)
+				? allowed.find(item => item !== null && canonicalNumber(item) === canonicalNumber(value)) : undefined;
+			return reverse && value !== null ? reverse[value] : value;
+		};
+		const previous = membership ? current : wire(was), next = wire(edit.v);
+		if (previous === undefined || next === undefined || allowed && !allowed.includes(next)) return { result: "rejected", reason: "operation.change" };
+		const key = report.seed[view.input.name];
+		const result = membership
+			? await update(route, key, previous, !current.includes(Number(next)), { [membership.member]: Number(next) })
+			: await update(route, key, previous, next, ...(parameter ? [{ [parameter]: record.key }] : []));
+		if (WRITTEN.includes(result.result)) await this.notice({ records: [{ type: view.input.path, key }, ...(record ? [record] : [])] });
 		return result;
 	}
 

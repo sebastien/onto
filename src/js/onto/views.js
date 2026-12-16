@@ -793,6 +793,8 @@ export class ViewOperator {
 			} else discovered = typeof this.access?.discover === "function" ? [...this.access.discover(state, read.provides ?? null)] : this.discoverKeys(state, read.provides);
 			for (const key of read.provides || read.list ? discovered : []) this.checkValue(read.list ? read.input : read.provides, key);
 			return { status: "ok", logs, gaps, discovered, related, emptyTypes: response.emptyTypes, emptyInputs: response.emptyInputs,
+				...(read.contextFields && { context: Object.fromEntries(read.contextFields.filter(key => Object.hasOwn(response.document, key))
+					.map(key => [key, response.document[key]])) }),
 				...(Number.isInteger(total) ? { total } : {}) };
 		} catch (error) {
 			if (error instanceof Failure && error.kind === Failure.Defect) throw error;

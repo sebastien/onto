@@ -1003,16 +1003,19 @@ class MappingScopeCompiler:
 			return derive(V.Ref, typePath, key)
 		return derive(V.Ref, typePath, derive(V.builtin("concat"), optional(self.root("@scope")), "/", key))
 
-	def paths(self, expr: Expression | None) -> list[list[str]]:
-		"""Collect source paths read by a mapping expression."""
+	def paths(self, expr: Expression | None, *, requiredOnly: bool = False) -> list[list[str]]:
+		"""Collect source paths, optionally excluding inputs with a literal fallback."""
 		if expr is None:
 			return []
 		if "path" in expr:
 			return [] if expr["path"] == SELF else [keyedSteps(expr["path"])]
 		if "call" in expr:
-			return [path for index, arg in enumerate(expr["args"]) if not (expr["call"] == "ref" and index == 0) for path in self.paths(arg)]
+			return [path for index, arg in enumerate(expr["args"]) if not (expr["call"] == "ref" and index == 0)
+				for path in self.paths(arg, requiredOnly=requiredOnly)]
 		if "coalesce" in expr:
-			return [path for item in expr["coalesce"] for path in self.paths(item)]
+			if requiredOnly and expr["coalesce"][-1].keys() & {"text", "boolean", "number"}:
+				return []
+			return [path for item in expr["coalesce"] for path in self.paths(item, requiredOnly=requiredOnly)]
 		return []
 
 	def condition(self, when: dict, value: AnyValue) -> AnyValue:

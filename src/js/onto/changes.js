@@ -3,11 +3,11 @@
  * `integrations/hexa/changes.py`, from an operation bundle or a view bundle with writes.
  */
 
-import { Failure } from "hexa/shapes.js";
+import { decode, errors, Failure } from "hexa/shapes.js";
 import { run } from "hexa/runtime.js";
 import { loadBindingProgram } from "./binding.js";
 import { Model } from "./model.js";
-import { checkedDocument, requestFor, writeRequest } from "./requests.js";
+import { checkedDocument, requestFor, responseValue, writeRequest } from "./requests.js";
 import { cleanValue, named } from "./stages.js";
 import { typed } from "./types.js";
 import { canonicalNumber, handleOf, isAbsent, jsonEqual } from "./values.js";
@@ -153,6 +153,91 @@ async function bind(effects, programs, document) {
 // OPERATIONS
 //
 // -----------------------------------------------------------------------------
+
+/** Snapshot and reconcile keyed reads. Reject partial or ambiguous answers before filtering. */
+export function relatedRows(plan) {
+	function bind(spec) {
+		const shape = decode(spec.shape), { key, scope, identity } = spec;
+		return async (read, values) => {
+			const answer = await read(writeRequest(spec.request, values));
+			if (errors(answer, shape).length || Object.entries(identity).some(([path, name]) =>
+				responseValue(answer, path) !== values[name])) throw Error("Invalid related response");
+			const list = spec.rows ? answer[spec.rows] : answer;
+			const rows = spec.item ? list.map(row => row[spec.item]) : [...list];
+			if ((spec.count && answer[spec.count] !== rows.length) ||
+				new Set(rows.map(row => row[key])).size !== rows.length ||
+				rows.some(row => scope.some(name => row[name] !== values[name]))) throw Error("Incomplete related records");
+			return rows.sort((a, b) => a[key] - b[key]);
+		};
+	}
+	const root = bind(plan), { child, addition, key } = plan;
+	const nested = child && bind(child.read), when = child && decode(child.when), except = child && decode(child.except);
+	const addedShape = addition && decode(addition.shape);
+	return async (read, values, { normalize, changed, expect } = {}) => {
+		const snapshot = async () => {
+			const rows = await root(read, values);
+			if (!child) return rows;
+			const children = await Promise.all(rows.filter(row => !errors(row, when).length).map(async row => {
+				const items = await nested(read, { ...values, [child.parameter]: row[key] });
+				return items.filter(item => !changed || errors(item, except).length ||
+					!changed.includes(normalize(responseValue(item, child.value))));
+			}));
+			return { rows, children };
+		};
+		const before = await snapshot();
+		const ids = addition && new Set(before.map(row => row[key]));
+		return async () => {
+			const after = await snapshot();
+			if (!addition) return jsonEqual(before, after) ? {} : null;
+			const added = after.filter(row => !ids.has(row[key]));
+			if (!jsonEqual(before, after.filter(row => ids.has(row[key]))) || added.length !== Number(expect)) return null;
+			if (expect && (errors(added[0], addedShape).length || Object.entries(addition.match).some(
+				([field, path]) => added[0][field] !== responseValue(values, path)))) return null;
+			return { [addition.result]: added[0]?.[key] ?? null };
+		};
+	};
+}
+
+/** Predict a complete ordered collection after a command on a checked source snapshot. */
+export function collectionOperations({ collection, record, key, owner, index, children, operations }) {
+	const responses = new Map();
+	for (const [name, op] of Object.entries(operations))
+		if (op.effect === "create") responses.set(name, decode(op.response));
+	const empty = row => children.every(child => !row[child].length);
+	return {
+		empty,
+		plan(name, data, values) {
+			const op = operations[name], expected = structuredClone(data), rows = expected[collection];
+			const request = writeRequest(op.request, values);
+			if (op.effect === "create") {
+				return { request, expected, created: true, bindCreated(result) {
+					if (errors(result, responses.get(name)).length || !empty(result)) return false;
+					const added = result[record];
+					if (added[owner] !== values[owner] || added[index] !== rows.length ||
+						rows.some(row => row[record][key] === added[key])) return false;
+					rows.push(result);
+					return true;
+				} };
+			}
+			const target = rows.find(row => row[record][key] === values[op.target]);
+			if (!target) return { blocked: op.blocked };
+			if (op.effect === "delete") {
+				if (rows.length <= op.minimum || !empty(target)) return { blocked: op.blocked };
+				rows.splice(rows.indexOf(target), 1);
+				rows.forEach((row, i) => { row[record][index] = i; });
+			} else if (op.effect === "move") {
+				const { child, childKey, parentKey, member } = op;
+				const source = rows.find(row => row[child].some(link => link[childKey] === values[member]));
+				if (!source) return { blocked: op.blocked };
+				const [link] = source[child].splice(source[child].findIndex(item => item[childKey] === values[member]), 1);
+				link[parentKey] = target[record][key];
+				target[child].push(link);
+				target[child].sort((a, b) => a[childKey] - b[childKey]);
+			} else throw Error("Unknown collection effect");
+			return { request, expected };
+		},
+	};
+}
 
 /** Plan and run direct source changes from a bundle's operations; `operations` are the host's hexa effects. */
 export class SourceOperator {

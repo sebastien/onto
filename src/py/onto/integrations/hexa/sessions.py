@@ -18,6 +18,7 @@ from typing import Any
 from ...handles import derivedHandle, handleKey, sourceQualifiedHandle
 from ...observations.model import Observations, claimSlot, referenceHandles
 from ...observations.rooted import Evidence
+from ...ontology.model import unkeyed
 from ...ontology.rooted import Field, RootedView
 from ...store.origins import ORIGIN_SHARED, ORIGIN_STORE, RE_ELEMENT_KEY, elementPath, holds, isA, originOf, related
 from ...store.runtime import StoreError
@@ -411,6 +412,45 @@ def sessionBundle(operator: SessionViewOperator) -> Json:
 	return viewBundle(operator) | {"format": SESSION_BUNDLE_FORMAT, "store": operator.bundle}
 
 
+def rootUpdates(bundle: Json, view: str, routes: Json) -> Json:
+	"""Reverse reviewed mapping lines supplied by the opened record, including derived subjects."""
+	page = bundle["views"][view]
+	source = page["input"]["path"]
+	plans = [p for p in bundle["mapping"]["plans"] if p["source"] == source and not p["contextualScope"]]
+	operations = {op["name"]: op for op in bundle["operations"] if op["subject"] == source and op["effect"] == "update"}
+	result, seen = {}, set()
+	for route, edit in routes.items():
+		op = operations[edit["operation"]]
+		slot = edit["sourceSlot"]
+		ref = source.replace("/", ".") + "." + slot
+		member = edit.get("mappedField", edit["field"])
+		matches = [(plan, key) for plan in plans for key in plan["template"]["values"]
+			if key.removesuffix("?") == member and any(line["section"] == "values" and line["key"] == member
+				and slot.split(".") in line["inputs"] and not line["contextual"] for line in plan["lines"])]
+		if len(matches) != 1 or slot not in op["slots"] or op["read"] != edit["read"] or edit["parameter"] != page["input"]["name"]:
+			raise ValueError(f"{route} requires a unique mapping to a writable source slot")
+		plan, key = matches[0]
+		target, value = plan["target"], plan["template"]["values"][key]
+		choices = edit.get("choices", {})
+		if choices:
+			if len(set(choices.values())) != len(choices) or len(value.get("arguments", [])) != 1:
+				raise ValueError(f"{route} requires a reversible vocabulary")
+			value = value["arguments"][0]
+		if not edit.get("mappedField") and value.get("$") != ref:
+			raise ValueError(f"{route} requires a reversible scalar")
+		fields = [name for name, (alias, field) in page["selections"].items() if field["owner"] == target
+			and field["member"] == unkeyed(member) and page["matches"][name][0]["supplier"] == edit["read"]
+			and (alias == page["root"] or len(page["paths"][alias]) == 1)]
+		identity = (target, edit.get("scopeName"), member, edit.get("component"))
+		if len(fields) != 1 or identity in seen:
+			raise ValueError(f"{route} requires an unambiguous selected member")
+		seen.add(identity)
+		result[route] = {"target": target, "member": member, "selection": fields[0], "when": plan["when"],
+			"read": edit["read"], "slot": slot, "reverse": {v: k for k, v in choices.items()},
+			**{k: edit[k] for k in ("scopeName", "component", "absent") if k in edit}}
+	return result
+
+
 class Session:
 	"""A client's session: the state of the view it opened, and changes routed to each slot's holder (spec-09 "Changes")."""
 
@@ -676,6 +716,6 @@ class Session:
 		return {"statements": [{key: statement[key] for key in SLOT_KEYS if key in statement} | result for statement, result in zip(statements, results)]}
 
 
-__all__ = ["SESSION_BUNDLE_FORMAT", "KeySetTooLarge", "Session", "SessionViewOperator", "keyQuery", "sessionBundle"]
+__all__ = ["SESSION_BUNDLE_FORMAT", "KeySetTooLarge", "Session", "SessionViewOperator", "keyQuery", "rootUpdates", "sessionBundle"]
 
 # EOF

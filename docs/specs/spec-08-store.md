@@ -528,6 +528,13 @@ restricted to it:
   whose effective state the read includes (`active`, plus `include`):
   retractions applied, superseded claims removed, conflicts flagged, identity
   links applied and implicit instances listed.
+- **Materialised state.** A store may maintain derived current state. It must
+  give the same answer as replay through the requested generation and `seq`,
+  including ordering, versions, implicit instances and conflicts. A write must
+  publish the affected state or invalidate it atomically with the log. A stale
+  or absent copy requires replay or rebuild. Selection never narrows the
+  evidence that determines the result. Authorisation, audit and erasure apply
+  equally to derived copies.
 - **Answer.**
   - `head`, the partition's last `seq`;
   - `generation`;

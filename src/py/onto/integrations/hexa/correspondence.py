@@ -127,11 +127,13 @@ class FieldCorrespondence:
 		if facts is None:
 			reader = self.scopes[s]
 			scope, line = reader.scope, reader.scope.lines[l]
-			guards = [scope.into, scope.present, scope.ctx, scope.valid]
+			guards = [scope.into, scope.ctx, scope.valid]
 			# An update scope supplies claims on the referenced instance, not on the update row itself.
 			subjectType = reader.exprType(scope.into).path if scope.into else scope.source
 			conditions = tuple((reader, condition) for condition in (scope.when, line.when) if condition)
 			paths = [path for expr in [*guards, line.expr, *line.qualifiers.values()] for path in reader.paths(expr)]
+			# A presence guard can refine a reference from other reads without requiring them to supply the link.
+			paths += reader.paths(scope.present, requiredOnly=True)
 			paths += [path for _, condition in conditions for path in conditionPaths(condition) if path != SELF]
 			required = frozenset({(scope.source, "")} | {need for path in paths for part in reader.segments(path) for need in segmentNeeds(part)})
 			facts = self.lineFactsCache[key] = (subjectType, conditions, required, not scope.into and line.expr == {"path": SELF}, lineValues(reader, line))

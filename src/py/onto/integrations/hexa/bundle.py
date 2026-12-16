@@ -14,7 +14,7 @@ from dataclasses import asdict
 from typing import Any as AnyValue
 
 from hexa.shape import SLOTS, Slot, children as shapeChildren, compileShape, references as shapeSlots
-from hexa.shapes import encode
+from hexa.shapes import Any, encode, loose, nullable, slot
 from hexa.template import compileTemplate
 
 from ...binding.model import bindingBy
@@ -41,6 +41,190 @@ OPERATION_BUNDLE_FORMAT = "onto.operation-bundle/1"
 RE_SELECTOR_SLOT = re.compile(r":\$([A-Za-z][A-Za-z0-9.]*)")
 # Standard slots every hexa runtime declares itself.
 STANDARD_SLOTS = ("Location", "Origin")
+
+
+def scopedListOperation(name, read, *, rows, key, identity, shape, inputShape, request, effect, fields,
+		checks, changes=None, **rules):
+	"""Bind an edit to one checked list entry and compile its read-back assignments."""
+	delete = effect == "remove" and rules.get("absent")
+	if effect not in ("create", "update", "remove") or request.get("method") not in (("POST", "GET") if delete else ("POST",)):
+		raise ValueError(f"Invalid list operation: {name}")
+	if key in (changes or {}).values() or (effect != "create" and not changes and not delete):
+		raise ValueError(f"Invalid list assignments: {name}")
+	slots = set()
+	for check in checks.values():
+		slots.update(shapeSlots(compileShape(check)))
+	return {"effect": effect, "name": name, "read": read, "rows": rows, "key": key, "identity": identity,
+		"shape": encode(shape), "input": encode(inputShape), "request": request, "fields": fields,
+		"slots": slotsJson(slots), "checks": {key: encode(check) for key, check in checks.items()},
+		"writer": documentUpdate(name, {key: path.split(".") for key, path in changes.items()}) if changes else None, **rules}
+
+
+def creationOperation(name, inputShape, request, *, fields, reply, identities, confirm, **rules):
+	"""Compile a closed create input, writable leaves and independent read-back paths."""
+	if request.get("method") != "POST" or not request.get("path") or not identities:
+		raise ValueError(f"Invalid creation operation: {name}")
+	paths = {key: field["target"].split(".") for key, field in fields.items()}
+	if any(not field.get("verify") for field in fields.values()):
+		raise ValueError(f"Missing creation read-back: {name}")
+	return {"effect": "create", "name": name, "input": encode(inputShape), "request": request,
+		"writer": documentUpdate(name, paths, collapse=[key for key, field in fields.items() if field.get("collapse")]),
+		"fields": {key: {k: v for k, v in field.items() if k not in ("target", "collapse")} for key, field in fields.items()},
+		"reply": encode(reply), "identities": identities, "confirm": confirm, **rules}
+
+
+def condition(shape):
+	"""Compile a predicate including cross-record slot identities."""
+	return {"slots": slotsJson(shapeSlots(compileShape(shape))), "check": encode(shape)}
+
+
+def transitionStage(reads, check, *, select=None, **rules):
+	"""Check a wave of dependent reads and optionally bind one key for the next wave."""
+	slots = shapeSlots(compileShape(check))
+	if select:
+		slots = slots | shapeSlots(compileShape(select["match"]))
+		select = {**select, "match": encode(select["match"]), "shape": encode(select["shape"])}
+	return {"reads": reads, "slots": slotsJson(slots), "check": encode(check), "select": select, **rules}
+
+
+def transitionOperation(name, request, *, preserve, changes, generated=None, check=None, **rules):
+	"""Compile a single-send transition and its expected snapshot, including read-back identities.
+
+	Changes are constants or slots captured from the operation arguments. The
+	preserved roots are compared in full after applying just those assignments.
+	"""
+	if request.get("method") not in (("POST", "GET") if rules.get("commandGet") else ("POST",)) or not request.get("path"):
+		raise ValueError(f"Invalid transition request: {name}")
+	paths = {field: field.split(".") for field in changes}
+	if any(path[0] not in preserve for path in paths.values()):
+		raise ValueError(f"Unverified transition assignment: {name}")
+	inputs, changes = {}, dict(changes)
+	for field, value in changes.items():
+		if isinstance(value, tuple):
+			key, kind = value
+			if key not in inputs:
+				inputs[key] = slot(f"{name}.Argument{len(inputs)}", kind)
+			changes[field] = inputs[key]
+	shape = loose(inputs)
+	checks = compileShape(check or {})
+	return {"effect": "transition", "name": name, "request": request, "preserve": preserve,
+		"slots": slotsJson(shapeSlots(compileShape(shape)) | shapeSlots(checks)),
+		"input": encode(shape), "template": encode(changes), "update": documentUpdate(name, paths),
+		"generated": {key: {"path": path.split("."), "shape": encode(kind)}
+			for key, (path, kind) in (generated or {}).items()},
+		"check": encode(check) if check else None, **rules}
+
+
+def replacementDocument(groups, *, key, owner, external, difference, **rules):
+	"""Compile a whole-document replacement with keyed lists and a read-back-only aggregate."""
+	lists = [name for name, group in groups.items() if not group.get("root") and not group.get("item")]
+	for name, group in groups.items():
+		paths = group["paths"]
+		for field, target in group.get("references", {}).items():
+			if field not in paths or target not in [*lists, *external]:
+				raise ValueError(f"Invalid reference: {name}.{field} -> {target}")
+		for child, field in group.get("cascade", {}).items():
+			if groups[child]["references"].get(field) != name:
+				raise ValueError(f"Invalid cascade: {name} -> {child}.{field}")
+		if name in lists and (key in paths or owner in paths):
+			raise ValueError(f"Writable replacement identity: {name}")
+	parent, child = difference["parent"], difference["child"]
+	if (parent not in lists or child not in lists or groups[child]["references"].get(difference["link"]) != parent
+		or difference["base"] not in groups[parent]["amounts"] or difference["sum"] not in groups[child]["amounts"]
+		or difference["result"] in groups[parent]["paths"]):
+		raise ValueError("Invalid derived difference")
+	return {"key": key, "owner": owner, "lists": lists, "difference": {**difference,
+		"when": encode(difference["when"]), "number": encode(difference["number"])}, **rules}
+
+
+def linkedProjection(name, source, target, *, joins, client, **rules):
+	"""Bind a read-only join to a predicted record. Only the dependent side needs a writer."""
+	if set(target) != set(source) | set(rules.get("derive", {})):
+		raise ValueError(f"Unbound dependent field in {name}")
+	for key in ("always", "trigger", "onChange", "writable", "convert", "protect"):
+		if not set(rules.get(key, ())).issubset(target):
+			raise ValueError(f"Unknown dependent field in {name}.{key}")
+	binding = documentUpdate(name + ".Source", source)
+	return {**rules, "client": encode(client), "joins": joins,
+		"source": {key: binding[key] for key in ("slots", "read", "fields")},
+		"target": documentUpdate(name + ".Client", target)}
+
+
+def relatedRows(request, shape, *, key, rows=None, item=None, count=None, identity=None, scope=(),
+		child=None, addition=None):
+	"""Compile the keyed records a write must preserve, with at most one predicted addition."""
+	if child and addition:
+		raise ValueError("An addition requires a single keyed list")
+	plan = {"request": request, "shape": encode(shape), "key": key, "rows": rows, "item": item,
+		"count": count, "identity": identity or {}, "scope": list(scope)}
+	if child:
+		plan["child"] = {**child, "when": encode(child["when"]), "except": encode(child["except"])}
+	if addition:
+		plan["addition"] = {**addition, "shape": encode(addition["shape"])}
+	return plan
+
+
+def collectionEdit(operation, collection, *, key, link, owner=None, guards=(), membership=None,
+		preserve=(), order="stored", **rules):
+	"""Bind a document writer to one owned collection and its confirmation policy."""
+	if operation["effect"] != "update" or order not in ("stored", "key", "append"):
+		raise ValueError(f"Invalid collection writer: {collection}")
+	for path in operation["paths"].values():
+		if path[0] in (key, link, owner):
+			raise ValueError(f"Writable collection identity: {collection}.{path[0]}")
+	if collection in preserve:
+		raise ValueError(f"Edited collection excluded from payload: {collection}")
+	if membership and membership["actions"]["operations"]["move"]["child"] != collection:
+		raise ValueError(f"Unbound membership: {collection}")
+	return {"effect": "collection", "list": collection, "key": key, "link": link, "owner": owner,
+		"order": order, "preserve": list(preserve), "membership": membership,
+		"guards": [{"when": encode(loose(when)), "require": encode(loose(require) if isinstance(require, dict) else require), "message": message}
+			for when, require, message in guards], **rules}
+
+
+def collectionOperations(collection, record, key, *, owner, index, children, actions):
+	"""Bind ordered parent records and their keyed child lists to collection effects."""
+	operations = {}
+	for name, action in actions.items():
+		effect = action["effect"]
+		if effect not in ("create", "delete", "move"):
+			raise ValueError(f"Unknown collection effect: {effect}")
+		if effect == "move" and action["child"] not in children:
+			raise ValueError(f"Unbound child collection: {action['child']}")
+		if effect == "create":
+			action = {**action, "response": encode(action["response"])}
+		operations[name] = action
+	return {"collection": collection, "record": record, "key": key, "owner": owner,
+		"index": index, "children": children, "operations": operations}
+
+
+def documentUpdate(name, paths, *, replace=(), collapse=(), invalidate=None, reconcile=None):
+	"""Compile a sparse update of an open document. Only bound leaves are writable.
+
+	The host supplies the selected, version-checked original and validates edit
+	types. Original values may have different wire types from the edit.
+	"""
+	tree, fields = {}, {}
+	for index, (key, path) in enumerate(paths.items()):
+		if not path or key.endswith("?") or any(not step or step.endswith("?") for step in path):
+			raise ValueError(f"Invalid update path: {path}")
+		node = tree
+		for step in path[:-1]:
+			node = node.setdefault(step, {})
+			if not isinstance(node, dict):
+				raise ValueError(f"Overlapping update path: {path}")
+		if path[-1] in node:
+			raise ValueError(f"Duplicate or overlapping update path: {path}")
+		node[path[-1]] = fields[key + "?"] = slot(f"{name}.Field{index}", Any)
+
+	def reading(node):
+		return loose({key + "?": nullable(reading(child)) if isinstance(child, dict) else child
+			for key, child in node.items()})
+
+	return {"effect": "update", "slots": slotsJson(shapeSlots(compileShape(fields))),
+		"read": encode(reading(tree)), "fields": encode(fields), "body": encode(tree),
+		"paths": paths, "replace": list(replace), "collapse": list(collapse),
+		"invalidate": invalidate or {}, "reconcile": reconcile or {}}
 
 
 # -----------------------------------------------------------------------------
