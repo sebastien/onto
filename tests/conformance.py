@@ -516,16 +516,19 @@ def install() -> None:
 	async def sessionOpen(self, view, seed, fields=None, **options):
 		if self.conformance is None:
 			return await originalOpen(self, view, seed, fields, **options)
-		state, journal = self.conformance, []
-		state["journal"] = journal
-		if state["step"] is not None:
-			# NOTE: A change reads its view again: that read's journal is the change's.
-			state["step"]["journals"].append(journal)
-			return await originalOpen(self, view, seed, fields, **options)
 		options.setdefault("now", clockNow())
-		options["record"] = lambda entry: state["journal"].append(entry)
-		step = {"op": "open", "view": view, "seed": seed, "fields": fields, "now": options["now"], "journals": [journal]}
+		options["record"] = lambda entry: self.conformance["journal"].append(entry)
+		step = {"op": "open", "view": view, "seed": seed, "fields": fields, "now": options["now"], "journals": []}
 		return await recordStep(self, step, lambda: originalOpen(self, view, seed, fields, **options))
+
+	originalLoad = Session.load
+
+	async def sessionLoad(self, opened, cache, depths):
+		# NOTE: A step reads its view once or more, as a change reads it again: each read has its journal.
+		if self.conformance is not None:
+			self.conformance["journal"] = []
+			self.conformance["step"]["journals"].append(self.conformance["journal"])
+		return await originalLoad(self, opened, cache, depths)
 
 	async def sessionChange(self, changes):
 		if self.conformance is None:
@@ -541,7 +544,7 @@ def install() -> None:
 		step = {"op": "more", "population": population, "cursor": plain(cursor), "journals": []}
 		return await recordStep(self, step, lambda: originalMore(self, population, cursor))
 
-	Session.__init__, Session.open, Session.change, Session.more = sessionInit, sessionOpen, sessionChange, sessionMore
+	Session.__init__, Session.open, Session.load, Session.change, Session.more = sessionInit, sessionOpen, sessionLoad, sessionChange, sessionMore
 	originalNotice = Session.notice
 
 	async def sessionNotice(self, notice):

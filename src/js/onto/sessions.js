@@ -11,8 +11,8 @@
  * `StoreError`; any other failure is an append without an answer.
  */
 
-import { claimSlot, sourceState } from "./observations.js";
-import { requestFor } from "./requests.js";
+import { claimSlot } from "./observations.js";
+import { PopulationPages, SessionCache } from "./paging.js";
 import { StoreError } from "./store/errors.js";
 import { ORIGIN_SHARED, ORIGIN_STORE, elementPath, handleKey, holds, isA, originOf, related, unkeyedPath } from "./store/origins.js";
 import { encodeKey, referenceHandles, valueKey } from "./values.js";
@@ -25,6 +25,8 @@ import { Evidence, SESSION_BUNDLE_FORMAT, ViewOperator, ViewReadError, readWaves
 // -----------------------------------------------------------------------------
 
 const SLOT_KEYS = ["s", "p", "facet", "exists", "rel", "roles", "ctx"];
+/** The outcomes of a system write after which its record may have changed. */
+const WRITTEN = ["applied", "uncertain", "unconfirmed"];
 const pick = (item, keys) => Object.fromEntries(keys.filter(key => Object.hasOwn(item, key)).map(key => [key, item[key]]));
 /** A slot's identity: subject, member and context (spec-02). */
 const slotKey = item => claimSlot(pick(item, SLOT_KEYS));
@@ -203,7 +205,7 @@ export class SessionViewOperator extends ViewOperator {
 	/** Plan a view's system reads and store reads, with each field's holder and writability. */
 	async plan(view, seed, fields = null) {
 		const planned = await super.plan(view, seed, fields);
-		this.populationReads(this.views[view], planned);
+		new PopulationPages(this, this.views[view], planned).describe(planned);
 		const result = this.storePlan(view, fields, planned);
 		result.steps = [...result.steps, ...result.storeSteps];
 		delete result.storeSteps;
@@ -222,71 +224,6 @@ export class SessionViewOperator extends ViewOperator {
 		return [reads, owners];
 	}
 
-	/** Batch only missing selections; retain the answers in request order. */
-	async storeAnswers(reads, cache) {
-		const held = cache?.store ?? new Map(), keys = reads.map(read => valueKey(read));
-		for (const key of keys) if (cache?.saved?.has(key)) held.set(key, cache.saved.get(key));
-		const missing = reads.filter((_, i) => !held.has(keys[i]));
-		if (missing.length) {
-			const { results } = await this.access.storeRead({ reads: missing });
-			missing.forEach((read, i) => held.set(valueKey(read), results[i]));
-		}
-		return keys.map(key => held.get(key));
-	}
-
-	/** Resolve page hints through the hops supplying their populations. */
-	populationReads(rooted, planned, depths) {
-		const suppliers = new Map(), requests = new Map();
-		for (const path of Object.values(planned.paths)) {
-			rooted.paths[path.objectPopulation ?? path.population].forEach((hop, i) => {
-				const name = path.hops[i].supplier, alias = hop.population;
-				if (!name || !rooted.pages?.[alias] || hop.test !== undefined) return;
-				if (!suppliers.has(name)) suppliers.set(name, new Map());
-				suppliers.get(name).set(alias, rooted.pages[alias]);
-			});
-		}
-		for (const step of planned.steps) {
-			const name = step.step;
-			const params = this.reads[name].parameters;
-			if (!params) continue;
-			if (suppliers.get(name)?.size !== 1) throw new Error(`${name}: a paged request must supply one paged population`);
-			const [[alias, hint]] = suppliers.get(name);
-			const size = Math.min(hint, Object.values(params).find(p => p.part === "size").max ?? hint);
-			suppliers.get(name).set(alias, size);
-			requests.set(name, Array.from({ length: depths?.get(valueKey([alias, name])) ?? 1 }, (_, i) =>
-				Object.fromEntries(Object.entries(params).map(([k, p]) => [k, p.part === "number" ? p.first + i : size]))));
-			if (!step.requires.length) Object.assign(step, requestFor(this.reads[name], planned.seed[rooted.input.name], requests.get(name)[0]));
-		}
-		return [suppliers, requests];
-	}
-
-	/** Keep the requested prefix of a whole system response before following its keys. */
-	pageOutput(rooted, suppliers, depths, pages, name, output, index) {
-		if (output.status !== "ok") return output;
-		for (const [alias, size] of suppliers.get(name) ?? []) {
-			const sources = new Set(this.bundle.mapping.plans.filter(p => this.targetModel.isA(p.target, rooted.populations[alias].type)).map(p => p.source));
-			const rows = [...new Set(output.logs.flatMap(log => log.claims.filter(c => c.s && sources.has(log.instances[c.s].type)).map(c => c.s)))];
-			const depth = depths?.get(valueKey([alias, name])) ?? 1, end = depth * size;
-			const read = this.reads[name];
-			if (read.parameters) {
-				if (index % depth === depth - 1 && rows.length === size) (pages[alias] ??= {})[name] = { step: name, after: end };
-				if (rows.length > size) throw new Error(`${name}: response exceeds requested page size`);
-				continue;
-			}
-			if (rows.length <= end) continue;
-			(pages[alias] ??= {})[name] = { step: name, after: end };
-			const hidden = new Set(rows.slice(end));
-			const logs = output.logs.map(log => ({ ...log, instances: Object.fromEntries(Object.entries(log.instances).filter(([h]) => !hidden.has(h))),
-				claims: log.claims.filter(c => !hidden.has(c.s)), retractions: (log.retractions ?? []).filter(c => !hidden.has(c.s)) }));
-			output = { ...output, logs };
-			if (read.provides) {
-				const state = sourceState(this.sourceModel, logs);
-				output.discovered = this.access.discover ? [...this.access.discover(state, read.provides)] : this.discoverKeys(state, read.provides);
-			}
-		}
-		return output;
-	}
-
 	/** Run the store reads of the first wave, the system's reads, then the later store reads, and keep each claim from its slot's holder. */
 	async runReads(view, seed, fields = null, options = {}) {
 		const rooted = this.views[view];
@@ -295,10 +232,11 @@ export class SessionViewOperator extends ViewOperator {
 		const early = planned.root.handle;
 		const first = early ? this.storePlan(view, fields, structuredClone(planned)).storeSteps.filter(step => step.wave === 0) : [];
 		let [reads, owners] = SessionViewOperator.storeRequests(first, () => [early]);
-		const answers = await this.storeAnswers(reads, options.cache);
-		const [suppliers, requests] = this.populationReads(rooted, planned, options.depths);
-		const pages = {}, pageOutput = (name, output, index) => this.pageOutput(rooted, suppliers, options.depths, pages, name, output, index);
-		let [result, state, outcomes] = await super.runReads(view, seed, fields, { ...options, planned, pageOutput, requests });
+		const { cache = new SessionCache(), depths, ...rest } = options, storeRead = body => this.access.storeRead(body);
+		const answers = await cache.answers(reads, storeRead), pages = new PopulationPages(this, rooted, planned, depths);
+		pages.describe(planned);
+		let [result, state, outcomes] = await super.runReads(view, seed, fields, { ...rest, cache, planned, requests: pages.requests,
+			pageOutput: (...output) => pages.output(...output) });
 		result = this.storePlan(view, fields, result);
 		// NOTE: A list view's rows each anchor their partitions, read once its list read gave them (spec-09 "Rows").
 		const roots = Object.hasOwn(result, "rows") ? result.rows.map(row => row.handle) : result.root.handle ? [result.root.handle] : [];
@@ -310,7 +248,7 @@ export class SessionViewOperator extends ViewOperator {
 		};
 		const done = new Set(first.map(step => step.step));
 		const [later, laterOwners] = SessionViewOperator.storeRequests(result.storeSteps.filter(step => !done.has(step.step)), anchorsOf);
-		answers.push(...await this.storeAnswers(later, options.cache));
+		answers.push(...await cache.answers(later, storeRead));
 		reads = [...reads, ...later];
 		owners = [...owners, ...laterOwners];
 		const kept = holder => holder === this.system || holder === null;
@@ -319,7 +257,7 @@ export class SessionViewOperator extends ViewOperator {
 		result.steps = [...result.steps, ...result.storeSteps];
 		delete result.storeSteps;
 		result.store = { versions: new Map(), homes: {}, ordinal: Math.max(0, ...state.claims.map(claim => claim.n)) };
-		result.pages = pages;
+		result.pages = pages.cursors;
 		result.offAuthority = offAuthority;
 		state = { ...state, instances: { ...state.instances }, claims, retractions: [] };
 		owners.forEach(([step, anchor], index) => this.addStore(result, state, outcomes, step, anchor, reads[index], answers[index]));
@@ -401,6 +339,7 @@ export class Session {
 		this.report = null;
 		this.state = null;
 		this.opened = null;
+		this.cache = new SessionCache();
 	}
 
 	/** A handle for a new instance of `type`, source-qualified in the store's scope, so that its origin is the store (spec-09 "Origins"). */
@@ -411,16 +350,15 @@ export class Session {
 
 	/** Read a view and keep its state. */
 	async open(view, seed, fields = null, options = {}) {
-		const cache = options.cache ?? { previous: new Map(), system: new Map(), store: new Map() };
-		const [result, state, outcomes] = await this.operator.runReads(view, seed, fields, { ...options, cache });
-		delete cache.previous;
-		this.cache = cache;
-		this.continued = [];
-		options = { ...options };
-		delete options.cache;
+		return this.load([view, seed, fields, options], new SessionCache());
+	}
+
+	/** Read a view and hold it as the opened one, with the outputs `cache` has, as many pages deep as `depths` says. */
+	async load(opened, cache, depths = new Map()) {
+		const [view, seed, fields, options] = opened;
+		const [result, state, outcomes] = await this.operator.runReads(view, seed, fields, { ...options, cache, depths });
 		this.report = this.operator.projectSession(result, state, outcomes);
-		this.opened = [view, seed, fields, options];
-		Object.assign(this, { result, state, outcomes });
+		Object.assign(this, { opened, cache, depths, continued: [], result, state, outcomes });
 		return this.report;
 	}
 
@@ -432,7 +370,10 @@ export class Session {
 			return records.some(record => types.has(record.type))
 				|| this.operator.store.indexes.some(index => index.name === value.keys?.index && kinds.has(index.kind));
 		}
-		return records.some(({ type, key }) => {
+		return records.some(({ type, key, created }) => {
+			// NOTE: No held output can name a record that did not exist, so a created one concerns what may produce its type.
+			if (created && (read.provides?.path === type || read.bindings.some(id => this.operator.bundle.bindings[id].scopes.some(scope => scope.type === type))))
+				return true;
 			const handle = `${type.split("/").at(-1)}_${encodeKey(String(key))}`;
 			return (type === read.input.path && String(key) === String(value)) || output.logs?.some(log => log.instances[handle]?.type === type);
 		});
@@ -440,6 +381,7 @@ export class Session {
 
 	/** Invalidate affected reads, then rebuild the view up to its held page depths. */
 	async notice(notice) {
+		if (!this.opened) return this.report;
 		if (!Object.hasOwn(notice, "records") && !Object.hasOwn(notice, "partitions") && this.operator.access.noticeRecords)
 			notice = { records: this.operator.access.noticeRecords(notice) };
 		const { records = [], partitions = [] } = notice;
@@ -448,18 +390,18 @@ export class Session {
 		const previous = new Map([...system].filter(([key, output]) => !this.affected(JSON.parse(key), output, records, kinds)));
 		const held = new Map([...store].filter(([key]) => !partitions.includes(JSON.parse(key).partition)));
 		if (previous.size === system.size && held.size === store.size) return this.report;
-		return this.refresh(previous, held, this.opened[3].depths);
+		return this.refresh(new SessionCache(previous, held), this.depths);
 	}
 
-	async refresh(previous, held, depths) {
-		const [view, seed, fields, options] = this.opened;
-		const continued = this.continued;
-		await this.open(view, seed, fields, { ...options, depths, cache: { previous, saved: held, store: new Map(), system: new Map() } });
+	/** Read the opened view again from the outputs kept, and the store pages it had continued. */
+	async refresh(cache, depths) {
+		const { continued } = this;
+		await this.load(this.opened, cache, depths);
 		for (const [population, partition] of continued) {
 			const cursor = Object.values(this.result.pages[population] ?? {}).find(c => c.partition === partition);
 			if (cursor) await this.more(population, cursor);
 		}
-		delete this.cache.saved;
+		this.cache.settle();
 		return this.report;
 	}
 
@@ -469,19 +411,19 @@ export class Session {
 		const key = Object.keys(pages).find(k => valueKey(pages[k]) === valueKey(cursor));
 		if (!key) throw new Error("Unknown or expired population cursor");
 		if (!Object.hasOwn(cursor, "partition")) {
-			const depths = new Map(this.opened[3].depths), id = valueKey([population, key]);
+			const depths = new Map(this.depths), id = PopulationPages.key(population, key);
 			depths.set(id, (depths.get(id) ?? 1) + 1);
-			return this.refresh(this.cache.system, this.cache.store, depths);
+			return this.refresh(new SessionCache(this.cache.system, this.cache.store), depths);
 		}
 		const { partition, generation, asOf, after } = pages[key];
 		const step = result.steps.find(s => s.step === cursor.step);
 		const name = operator.matched(operator.views[result.view])[population][1];
 		const entry = step.select.find(item => item.population === name);
 		const read = { partition, generation, asOf, select: [{ ...entry, page: { ...entry.page, after } }] };
-		const [answer] = await operator.storeAnswers([read], this.cache);
+		const [answer] = await this.cache.answers([read], body => operator.access.storeRead(body));
 		if (this.result !== result || pages[key]?.after !== after) throw new Error("Expired population cursor");
 		if (!answer.error) this.continued.push([population, partition]);
-		else this.cache.store.delete(valueKey(read));
+		else this.cache.forget(read);
 		if (!answer.error || answer.status === 410) {
 			delete pages[key];
 			if (!Object.keys(pages).length) delete result.pages[population];
@@ -601,9 +543,28 @@ export class Session {
 	}
 
 	/**
+	 * Send an edit of the opened root to the host's reviewed update for its member (spec-10 "Hosted execution") and read
+	 * the record again when it may have changed. Answers `null` when no update is declared for the slot, else its result.
+	 */
+	async updateRoot(edit) {
+		const { operator, report } = this, view = report && operator.views[report.view], update = operator.access.systemUpdate;
+		if (!update || edit.s !== report?.root.handle || typeof edit.p !== "string" || !Object.hasOwn(view.rootUpdates ?? {}, edit.p)
+			|| operator.claimHolder(edit, this.state.instances) !== operator.system) return null;
+		// NOTE: A report names its fields as they were selected: by population, or by type.
+		const path = unkeyedPath(edit.p), selected = Object.entries(operator.select(report.view, Object.keys(report.fields)));
+		const [field] = selected.find(([, key]) => key === `${view.root}.${path}`) ?? [];
+		if (!field || !Object.hasOwn(edit, "v") || !Object.hasOwn(edit, "was") || Object.keys(edit).some(key => !["s", "p", "was", "v"].includes(key)))
+			return { result: "rejected", reason: "operation.change" };
+		const facts = report.facts.filter(fact => fact.subject === edit.s && fact.field === field && elementPath(fact.member ?? path) === edit.p);
+		if (facts.length > 1 || facts.some(fact => !fact.writable) || (facts[0]?.value ?? null) !== edit.was) return { result: "conflict" };
+		const key = report.seed[view.input.name], result = await update(view.rootUpdates[edit.p], key, edit.was, edit.v);
+		if (WRITTEN.includes(result.result)) await this.notice({ records: [{ type: view.input.path, key }] });
+		return result;
+	}
+
+	/**
 	 * Route a change set (spec-09 "Changes"): store-held statements to their home partitions, one batch per partition;
-	 * a single direct system edit can use a compiled root update (spec-10). After applying, the session reads
-	 * its view again.
+	 * a single edit of the opened root may go to its system host (`updateRoot`). After applying, the session reads its view again.
 	 */
 	async change(changes) {
 		const { operator } = this, bundle = operator.store;
@@ -612,20 +573,9 @@ export class Session {
 		const statements = [...(changes.claims ?? []).map(item => ({ ...item })), ...(changes.retractions ?? []).map(item => ({ ...item, retract: true }))];
 		const [homes, via] = this.homes(statements, types);
 		const results = statements.map(() => ({})), groups = new Map();
-		const [edit] = statements, report = this.report;
-		const view = report && operator.views[report.view];
-		if (statements.length === 1 && !changes.instances && edit.s === report?.root.handle && typeof edit.p === "string"
-			&& Object.hasOwn(view?.rootUpdates ?? {}, edit.p) && operator.access.systemUpdate
-			&& operator.claimHolder(edit, this.state.instances) === operator.system) {
-			const field = `${view.root}.${unkeyedPath(edit.p)}`;
-			const facts = report.facts.filter(f => f.subject === edit.s && f.field === field && elementPath(f.member ?? unkeyedPath(edit.p)) === edit.p);
-			if (!Object.hasOwn(report.fields, field) || !Object.hasOwn(edit, "v") || !Object.hasOwn(edit, "was")
-				|| Object.keys(edit).some(k => !["s", "p", "was", "v"].includes(k)))
-				results[0] = { result: "rejected", reason: "operation.change" };
-			else if (facts.length > 1 || facts.some(f => !f.writable) || (facts[0]?.value ?? null) !== edit.was)
-				results[0] = { result: "conflict" };
-			else results[0] = await operator.access.systemUpdate(view.rootUpdates[edit.p], report.seed[view.input.name], edit.was, edit.v);
-		}
+		// NOTE: One edit of the opened root may use the host's reviewed update; every other system-held slot is read-only.
+		const edited = statements.length === 1 && !changes.instances && await this.updateRoot(statements[0]);
+		if (edited) results[0] = edited;
 		statements.forEach((statement, index) => {
 			if (results[index].result) return;
 			const subject = operator.subjectOf(statement), type = types[subject];
@@ -654,11 +604,8 @@ export class Session {
 			}
 			for (const index of indexes) results[index] = outcome;
 		}
-		if (this.opened && results.some(result => result.result === "applied")) {
-			const partitions = [...groups].filter(([, indexes]) => results[indexes[0]].result === "applied").map(([p]) => p);
-			if (partitions.length) await this.notice({ partitions });
-			else await this.notice({ records: [{ type: view.input.path, key: report.seed[view.input.name] }] });
-		}
+		const partitions = [...groups].filter(([, indexes]) => results[indexes[0]].result === "applied").map(([partition]) => partition);
+		if (this.opened && partitions.length) await this.notice({ partitions });
 		return { statements: statements.map((statement, index) => ({ ...pick(statement, SLOT_KEYS), ...results[index] })) };
 	}
 
@@ -668,8 +615,8 @@ export class Session {
 		if (this.opened && !dryRun) {
 			const { type, subject } = change;
 			const key = subject?.handle ? handleKey(subject.handle, type) : subject?.key;
-			const records = result.operations.filter(op => ["applied", "uncertain", "unconfirmed"].includes(op.status))
-				.map(op => ({ type, key: op.key ?? key }));
+			const records = result.operations.filter(op => WRITTEN.includes(op.status))
+				.map(op => ({ type, key: op.key ?? key, ...(change.effect === "create" ? { created: true } : {}) }));
 			if (records.length) await this.notice({ records });
 		}
 		return result;

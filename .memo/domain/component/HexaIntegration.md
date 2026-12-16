@@ -1,7 +1,7 @@
 ---
 identity: "onto:component:hexa-integration"
 created: 2026-11-25T19:44:10.612619+00:00
-updated: 2026-12-15T20:37:57.126693+00:00
+updated: 2026-12-16T20:11:19.190979+00:00
 title: hexa integration component
 ---
 # hexa integration component
@@ -13,12 +13,13 @@ read catalogue, and bundles for the JavaScript runtime.
 
 - *Package*: `src/py/onto/integrations/hexa/`; spec-06 "Layout" lists its
   modules (compiler, vocabulary, stages, unfold, runs, writing, catalogue,
-  views, requests, changes, bundle, operations, model).
+  views, requests, changes, sessions, paging, host, bundle, operations, model).
 - *Interfaces*: `HexaBindingOperator` (`compile`, `result`, `formatsUpdate`,
   `approve`, `compileWrite`), `HexaMappingOperator`, `HexaViewOperator` (`plan`,
   `report`, `retrieve`, `runReads`, `changeSource`), `OperationCatalogue` for a
   host's declared operations (spec-10), their functional forms, `viewBundle`,
-  `operationBundle`,
+  `operationBundle`, `Session` and `SessionViewOperator` for views over a system
+  and a store (spec-09), `checkHost` for a host's JSON catalogue,
   `vocabularyConformance` and `IntegrationUnavailable`.
 - *Host hooks*: the host persists outcomes and supplies previous output
   (`OutputPreviousRead`, `RetractionsPendingRead`); views take an `access`

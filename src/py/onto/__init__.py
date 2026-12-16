@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from .text import Diagnostic, FormatError, Source
-from .ontology.overlay import applyOverlay
 from .ontology import (
+	applyOverlay,
 	Operator as OntologyOperator,
 	Model,
 	Ontology,

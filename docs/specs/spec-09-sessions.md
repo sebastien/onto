@@ -631,7 +631,8 @@ A population with `page=N` is read a page at a time, from each supplier:
 - **System suppliers.** A system read may declare page parameters, as list
   reads do. One without them is read whole, and the session keeps one page of
   its instances, in the read's order. `more` reuses the whole response for a
-  locally paged read. For a read with [page parameters](spec-06-hexa.md),
+  locally paged read. References to the instances a page leaves out are left
+  out too, and a collection that loses members is partial. For a read with [page parameters](spec-06-hexa.md),
   it requests only the next page. The report's calls give the actual page
   parameter values.
 - **Store suppliers.** The store pages its population selections, the most
@@ -669,8 +670,9 @@ A population with `page=N` is read a page at a time, from each supplier:
 ### Notices
 
 `session.notice({records, partitions})` returns the refreshed report. Either
-array may be omitted. Records have `type` and `key`; partitions are partition
-IDs. A notice says what changed, never how:
+array may be omitted. Before a view is opened a notice does nothing. Records have `type` and `key`, and `created: true` when
+they are new; partitions are partition IDs. A notice says what changed, never
+its values:
 
 - **System notices** name source records, as a source type and a key. Hosts
   translate their systems' own notices into them, such as the tables and
@@ -682,12 +684,13 @@ On a notice, a session drops the outputs of the reads it concerns:
 
 | Read | Dropped when |
 | --- | --- |
-| A system read | Its input is one of the records, or the instances it bound include one |
+| A system read | Its input is one of the records, or the instances it bound include one; or a record is `created` and the read's bindings select its type, or the read provides that type's key |
 | A list read | Its row type or a related type tested by its query is a record's type, since a row may enter or leave the list; or its key query used an index of a noticed partition's kind |
 | A store read | It read a noticed partition |
 
 It then reruns the retrievals and lists that used them. Requests it did not
-drop are answered from what it kept.
+drop are answered from what it kept, except those that failed: any refresh
+asks for them again. A store's `404` is an answer, not a failure.
 
 ### Changes
 

@@ -479,7 +479,7 @@ export class ViewOperator {
 					const inputs = operator.readValues(name, providers.get(name), param, seed, outputs);
 					values.set(name, inputs.flatMap(value => (requests?.get(name) ?? [null]).map(page => [value, page])));
 					for (const [value, page] of values.get(name)) {
-						const id = valueKey([name, value, page]), held = cache?.previous.get(id);
+						const id = valueKey([name, value, page]), held = cache?.recall(id);
 						if (held) {
 							items.push([name, value, id, { held }]);
 							continue;
@@ -494,7 +494,7 @@ export class ViewOperator {
 				for (const name of names) outputs.set(name, []);
 				for (const [name, value, id, item] of items) {
 					let output = item.held ?? (yield* operator.readProcess(env, name, value, item, sent.get(item.key)));
-					cache?.system.set(id, output);
+					cache?.keep(id, output);
 					if (pageOutput) output = pageOutput(name, output, outputs.get(name).length);
 					const limit = operator.views[view].max ?? 100;
 					if (output.related?.length > limit) {

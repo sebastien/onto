@@ -77,6 +77,9 @@ def testReplacementPreservesWirePresence(catalogue):
 	entry, _ = replay(host, [doc | {"details": {"names": None}, "meta": {}}], dry=True)
 	assert entry["request"]["body"]["details"] == {"names": None}
 	assert "expectedVersion" not in entry["request"]["body"]
+	# An unrelated edit keeps each null where it was read: on the leaf or on its parent.
+	entry, _ = replay(host, [doc | {"details": None, "family": {"name": None}}], dry=True)
+	assert (entry["request"]["body"]["details"], entry["request"]["body"]["family"]) == (None, {"name": None})
 	clear = CHANGE | {"changes": [{"p": "FamilyName", "was": "Smith", "v": None}]}
 	entry, _ = replay(host, [doc | {"family": {"name": "Smith"}}], clear, True)
 	assert entry["request"]["body"]["family"] is None

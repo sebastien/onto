@@ -222,12 +222,13 @@ Hosts declare operations beside reads (spec-06), each with:
 With `preserveWire`, compilation joins each body leaf to a direct read path
 by source slot, including simple references. This is limited to a single
 root record on each side. The writer keeps an omitted optional leaf omitted,
-restores an empty parent when read as `{}`, and preserves an unchanged
+restores an empty or null parent as it was read, and preserves an unchanged
 numeric reference key as a number. It validates and confirms a numeric
 assignment by canonical value but sends its supplied decimal spelling,
 without rounding through binary floating point. It rejects an unexpected
 change of spelling. Only bound fields are restored, never a
-whole original object. A nullable parent cannot have another written child.
+whole original object. A nullable parent becomes null when its field is
+cleared or it was read as null; a null field read inside it stays there. It cannot have another written child.
 An optional transport revision must be a positive safe integer when present;
 its destination cannot overlap a body field. These rules run on each fresh
 read, including a retry, and are encoded in the operation's `wire` plan.
@@ -344,7 +345,8 @@ Direct changes do not establish target writability.
 
 **DEC0047 runtime scope.** `Session.changeSource` accepts the same change
 and dry-run option as its view operator. Applied, unconfirmed and uncertain
-writes refresh affected reads as source notices, preserving held page depths.
+writes refresh affected reads as source notices, preserving held page depths;
+a create's notice marks its record `created`.
 Dry runs do not invalidate reads. General target reversal, target planning
 and derived target writability below belong to the next milestone.
 
@@ -482,8 +484,8 @@ from exact target members (including element keys) to reviewed host edit
 names. For one scalar claim on the opened root, `Session.change` checks the
 system holder and seen value, then delegates to
 `access.systemUpdate(name, rootKey, was, value)`. The host owns the fresh
-read, authorization, execution and confirmation. An applied result refreshes
-the session. This limited path does not infer that other elements of the
+read, authorization, execution and confirmation. An applied, unconfirmed or uncertain
+result refreshes the session. This limited path does not infer that other elements of the
 same collection are writable or enable multi-statement system updates.
 
 - **Bundle.** The `onto.view-bundle/3` session bundle (spec-09) gains:

@@ -25,8 +25,7 @@ from ..inventory import Inventory, defaultBinding, draftFromOpenApi, inventoryFr
 from ..meta import META_DOMAIN, metaDeclarations, metaObservations
 from ..mapping import Mapping, mappingCoverage, mappingReverse, mappingToJson, printMapping
 from ..observations import Observations, mergeObservationLogs, observationsFromJson, observationsToJson, printObservationsCompact, printObservationsLog, printObservationsState, reconcileObservations
-from ..ontology import Ontology, loadOntology, normaliseOntology, ontologyDiff, ontologyFromJson, ontologyToJson, parseOntology, printIds, printOntology, printOntologyDiff
-from ..ontology.overlay import applyOverlay
+from ..ontology import Ontology, applyOverlay, loadOntology, normaliseOntology, ontologyDiff, ontologyFromJson, ontologyToJson, parseOntology, printIds, printOntology, printOntologyDiff
 from ..referential import Referential, printReferential, referentialToJson
 from ..store import Store, StoreOperator, printStore, storeToJson
 from ..text import Diagnostic, FormatError, Loc, Source, annotation, layoutText

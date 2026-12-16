@@ -13,7 +13,6 @@ from copy import deepcopy
 import json
 import uuid
 from collections import defaultdict
-from dataclasses import replace
 from typing import Any
 
 from ...handles import derivedHandle, handleKey, sourceQualifiedHandle
@@ -24,7 +23,7 @@ from ...store.origins import ORIGIN_SHARED, ORIGIN_STORE, RE_ELEMENT_KEY, elemen
 from ...store.runtime import StoreError
 from .bundle import SESSION_BUNDLE_FORMAT, viewBundle
 from .catalogue import ListFilter, ListKeys, ListRead
-from .requests import requestFor
+from .paging import PopulationPages, SessionCache
 from .views import HexaViewOperator, ReadOutcome, ViewReadError, readWaves
 
 # -----------------------------------------------------------------------------
@@ -214,7 +213,7 @@ class SessionViewOperator(HexaViewOperator):
 	async def plan(self, view: str, seed: dict, fields: list[str] | None = None) -> dict:
 		"""Plan a view's system reads and store reads, with each field's holder and writability."""
 		result = await super().plan(view, seed, fields)
-		self.populationReads(self.views[view], result, {})
+		PopulationPages(self, self.views[view], result).describe(result)
 		result = self.storePlan(view, fields, result)
 		result["steps"] = result["steps"] + result.pop("storeSteps")
 		return result
@@ -257,72 +256,6 @@ class SessionViewOperator(HexaViewOperator):
 				owners.append((step, anchor))
 		return reads, owners
 
-	def storeAnswers(self, reads, cache):
-		"""Batch only missing selections; retain the answers in request order."""
-		held = cache["store"] if cache is not None else {}
-		keys = [json.dumps(read, sort_keys=True) for read in reads]
-		if cache and "saved" in cache:
-			held.update({k: cache["saved"][k] for k in keys if k in cache["saved"]})
-		missing = [read for read, key in zip(reads, keys) if key not in held]
-		if missing:
-			answers = self.access.storeRead({"reads": missing})["results"]
-			held.update(zip([k for k in keys if k not in held], answers, strict=True))
-		return [held[key] for key in keys]
-
-	def populationReads(self, rooted, planned, depths):
-		"""Resolve a page hint through the hop that supplies its population."""
-		suppliers, requests = defaultdict(dict), {}
-		for path in planned["paths"].values():
-			for hop, route in zip(rooted.paths[path.get("objectPopulation") or path["population"]], path["hops"]):
-				name, alias = route["supplier"], hop.population
-				if name and alias in rooted.pages and hop.test is None:
-					suppliers[name][alias] = rooted.pages[alias]
-		for step in planned["steps"]:
-			name = step["step"]
-			read = self.reads[name]
-			if isinstance(read, ListRead) or not read.parameters:
-				continue
-			if len(suppliers[name]) != 1:
-				raise ValueError(f"{name}: a paged request must supply one paged population")
-			alias, size = next(iter(suppliers[name].items()))
-			limit = next(p.max for p in read.parameters.values() if p.part == "size")
-			size = suppliers[name][alias] = min(size, limit or size)
-			requests[name] = [{k: p.first + i if p.part == "number" else size for k, p in read.parameters.items()}
-				for i in range(depths.get((alias, name), 1))]
-			if not step["requires"]:
-				step.update(requestFor(read, planned["seed"][rooted.input.name], requests[name][0]))
-		return suppliers, requests
-
-	def pageOutput(self, rooted, suppliers, depths, pages, name, output, index):
-		"""Keep the requested prefix of a whole system response before following its keys."""
-		if output["status"] != "ok":
-			return output
-		for alias, size in suppliers.get(name, {}).items():
-			sources = {s.scope.source for s in self.scopes if self.targetModel.isA(s.scope.target, rooted.populations[alias].type)}
-			logs = output["logs"]
-			rows = list(dict.fromkeys(c["s"] for log in logs for c in log.claims if c.get("s") and log.instances[c["s"]]["type"] in sources))
-			depth = depths.get((alias, name), 1)
-			end = depth * size
-			read = self.reads[name]
-			if not isinstance(read, ListRead) and read.parameters:
-				if index % depth == depth - 1 and len(rows) == size:
-					pages.setdefault(alias, {})[name] = {"step": name, "after": end}
-				if len(rows) > size:
-					raise ValueError(f"{name}: response exceeds requested page size")
-				continue
-			if len(rows) <= end:
-				continue
-			pages.setdefault(alias, {})[name] = {"step": name, "after": end}
-			hidden = set(rows[end:])
-			logs = [replace(log, instances={k: v for k, v in log.instances.items() if k not in hidden},
-				claims=[c for c in log.claims if c.get("s") not in hidden], retractions=[c for c in log.retractions if c.get("s") not in hidden]) for log in logs]
-			output = {**output, "logs": logs}
-			if read.provides:
-				state = self.sourceState(logs)
-				discover = getattr(self.access, "discover", self.discoverKeys)
-				output["discovered"] = list(discover(state, read.provides))
-		return output
-
 	async def runReads(self, view: str, seed: dict, fields: list[str] | None = None, now: str | None = None, **options):
 		"""Run the store reads of the first wave, the system's reads, then the later store reads, and keep each claim
 		from its slot's holder (spec-09 "Reads and waves")."""
@@ -332,11 +265,11 @@ class SessionViewOperator(HexaViewOperator):
 		early = planned["root"]["handle"]
 		first = [step for step in self.storePlan(view, fields, copy.deepcopy(planned))["storeSteps"] if step["wave"] == 0] if early else []
 		reads, owners = self.storeRequests(first, lambda step: [early])
-		answers = self.storeAnswers(reads, options.get("cache"))
-		pages, depths = {}, options.pop("depths", {})
-		suppliers, requests = self.populationReads(rooted, planned, depths)
-		page = lambda name, output, index: self.pageOutput(rooted, suppliers, depths, pages, name, output, index)
-		result, state, outcomes = await super().runReads(view, seed, fields, now, planned=planned, pageOutput=page, requests=requests, **options)
+		cache = options.setdefault("cache", SessionCache())
+		answers = cache.answers(reads, self.access.storeRead)
+		pages = PopulationPages(self, rooted, planned, options.pop("depths", None))
+		pages.describe(planned)
+		result, state, outcomes = await super().runReads(view, seed, fields, now, planned=planned, pageOutput=pages.output, requests=pages.requests, **options)
 		result = self.storePlan(view, fields, result)
 		# NOTE: A list view's rows each anchor their partitions, read once its list read gave them (spec-09 "Rows").
 		roots = [row["handle"] for row in result["rows"]] if "rows" in result else [result["root"]["handle"]] if result["root"]["handle"] else []
@@ -351,14 +284,14 @@ class SessionViewOperator(HexaViewOperator):
 
 		done = {step["step"] for step in first}
 		later, laterOwners = self.storeRequests([step for step in result["storeSteps"] if step["step"] not in done], anchorsOf)
-		answers += self.storeAnswers(later, options.get("cache"))
+		answers += cache.answers(later, self.access.storeRead)
 		reads, owners = reads + later, owners + laterOwners
 		claims = [claim for claim in state.claims if self.claimHolder(claim, state.instances) in (self.system, None)]
 		offAuthority = [claim for claim in state.claims if self.claimHolder(claim, state.instances) not in (self.system, None)]
 		ordinal = max((claim["n"] for claim in state.claims), default=0)
 		result["steps"] = result["steps"] + result.pop("storeSteps")
 		result["store"] = {"versions": {}, "homes": {}, "ordinal": ordinal}
-		result["pages"] = pages
+		result["pages"] = pages.cursors
 		result["offAuthority"] = offAuthority
 		state = Observations(state.obs, state.sources, dict(state.instances), claims, [], state.diagnostics)
 		for (step, anchor), read, answer in zip(owners, reads, answers):
@@ -485,6 +418,7 @@ class Session:
 		self.report: dict | None = None
 		self.state: Observations | None = None
 		self.opened: tuple | None = None
+		self.cache = SessionCache()
 
 	def newHandle(self, type: str) -> str:
 		"""A handle for a new instance of `type`, source-qualified in the store's scope with a new UUID as its key, so
@@ -493,13 +427,14 @@ class Session:
 
 	async def open(self, view: str, seed: dict, fields: list[str] | None = None, **options) -> dict:
 		"""Read a view and keep its state."""
-		cache = options.pop("cache", {"previous": {}, "store": {}, "system": {}})
-		depths = options.get("depths", {})
-		result, state, outcomes = await self.operator.runReads(view, seed, fields, cache=cache, **options)
-		cache.pop("previous")
-		self.cache, self.continued, self.depths = cache, [], depths
+		return await self.load((view, seed, fields, options), SessionCache(), {})
+
+	async def load(self, opened: tuple, cache: SessionCache, depths: dict[tuple[str, str], int]) -> dict:
+		"""Read a view and hold it as the opened one, with the outputs `cache` has, as many pages deep as `depths` says."""
+		view, seed, fields, options = opened
+		result, state, outcomes = await self.operator.runReads(view, seed, fields, cache=cache, depths=depths, **options)
+		self.opened, self.cache, self.continued, self.depths = opened, cache, [], depths
 		self.report = self.operator.projectSession(result, state, outcomes)
-		self.opened = (view, seed, fields, options)
 		self.result, self.state, self.outcomes = result, state, outcomes
 		return self.report
 
@@ -511,7 +446,11 @@ class Session:
 			index = value.get("keys", {}).get("index")
 			return any(r["type"] in types for r in records) or any(i["name"] == index and i["kind"] in kinds for i in self.operator.bundle["indexes"])
 		for record in records:
-			type, key = record["type"], record["key"]
+			type, key = record["type"], record.get("key")
+			# NOTE: No held output can name a record that did not exist, so a created one concerns what may produce its type.
+			if record.get("created") and (type in {scope.type for binding in read.bindings for scope in binding.scopes}
+				or read.provides and read.provides.path == type):
+				return True
 			if type == read.input.path and str(key) == str(value):
 				return True
 			handle = derivedHandle(type, str(key))
@@ -521,26 +460,28 @@ class Session:
 
 	async def notice(self, notice: Json) -> Json:
 		"""Invalidate affected reads, then rebuild the view up to its held page depths."""
+		if not self.opened:
+			return self.report
 		if "records" not in notice and "partitions" not in notice and callable(translate := getattr(self.operator.access, "noticeRecords", None)):
 			notice = {"records": translate(notice)}
 		records, partitions = notice.get("records", []), set(notice.get("partitions", []))
 		kinds = {p.split("/", 1)[0] for p in partitions}
-		system, store = self.cache["system"], self.cache["store"]
+		system, store = self.cache.system, self.cache.store
 		previous = {k: v for k, v in system.items() if not self.affected(k[0], json.loads(k[1]), v, records, kinds)}
 		held = {k: v for k, v in store.items() if json.loads(k)["partition"] not in partitions}
 		if len(previous) == len(system) and len(held) == len(store):
 			return self.report
-		return await self.refresh(previous, held, self.depths)
+		return await self.refresh(SessionCache(previous, held), self.depths)
 
-	async def refresh(self, previous, held, depths):
-		view, seed, fields, options = self.opened
+	async def refresh(self, cache: SessionCache, depths: dict[tuple[str, str], int]) -> dict:
+		"""Read the opened view again from the outputs kept, and the store pages it had continued."""
 		continued = self.continued
-		await self.open(view, seed, fields, cache={"previous": previous, "saved": held, "store": {}, "system": {}}, **{**options, "depths": depths})
+		await self.load(self.opened, cache, depths)
 		for population, partition in continued:
 			cursor = next((c for c in self.result["pages"].get(population, {}).values() if c.get("partition") == partition), None)
 			if cursor:
 				await self.more(population, cursor)
-		self.cache.pop("saved")
+		self.cache.settle()
 		return self.report
 
 	async def more(self, population: str, cursor: Json) -> Json:
@@ -551,17 +492,17 @@ class Session:
 			raise ValueError("Unknown or expired population cursor")
 		if "partition" not in cursor:
 			depths = {**self.depths, (population, key): self.depths.get((population, key), 1) + 1}
-			return await self.refresh(self.cache["system"], self.cache["store"], depths)
+			return await self.refresh(SessionCache(self.cache.system, self.cache.store), depths)
 		step = next(s for s in self.result["steps"] if s["step"] == cursor["step"])
 		name = self.operator.matched(self.operator.views[self.result["view"]])[population][1]
 		entry = next(item for item in step["select"] if item.get("population") == name)
 		read = {k: cursor[k] for k in ("partition", "generation", "asOf")}
 		read["select"] = [{**entry, "page": {**entry["page"], "after": cursor["after"]}}]
-		answer, = self.operator.storeAnswers([read], self.cache)
+		answer, = self.cache.answers([read], self.operator.access.storeRead)
 		if "error" not in answer:
 			self.continued.append((population, read["partition"]))
 		else:
-			self.cache["store"].pop(json.dumps(read, sort_keys=True))
+			self.cache.forget(read)
 		if "error" not in answer or answer.get("status") == 410:
 			del pages[key]
 			if not pages:
@@ -684,7 +625,8 @@ class Session:
 		if self.opened and not dryRun:
 			subject = change.get("subject", {})
 			key = handleKey(subject["handle"], change["type"]) if "handle" in subject else subject.get("key")
-			records = [{"type": change["type"], "key": op.get("key", key)} for op in result["operations"]
+			created = {"created": True} if change["effect"] == "create" else {}
+			records = [{"type": change["type"], "key": op.get("key", key), **created} for op in result["operations"]
 				if op["status"] in ("applied", "uncertain", "unconfirmed")]
 			if records:
 				await self.notice({"records": records})

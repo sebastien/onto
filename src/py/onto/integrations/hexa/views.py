@@ -1316,8 +1316,8 @@ class HexaViewOperator:
 					values[name] = [(value, page) for value in inputs for page in (requests or {}).get(name, [None])]
 					for value, page in values[name]:
 						key = (name, json.dumps(value, sort_keys=True), json.dumps(page, sort_keys=True))
-						if cache is not None and key in cache["previous"]:
-							items.append((name, value, key, {"held": cache["previous"][key]}))
+						if cache is not None and (held := cache.recall(key)) is not None:
+							items.append((name, value, key, {"held": held}))
 							continue
 						item = operator.readEffect(name, value, page)
 						items.append((name, value, key, item))
@@ -1331,7 +1331,7 @@ class HexaViewOperator:
 					if output is None:
 						output = yield from operator.readProcess(env, name, value, item, sent.get(item.get("key")))
 					if cache is not None:
-						cache["system"][key] = output
+						cache.keep(key, output)
 					if pageOutput:
 						output = pageOutput(name, output, len(outputs[name]))
 					if "related" in output:

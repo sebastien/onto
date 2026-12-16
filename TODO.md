@@ -14,3 +14,19 @@
   at commit `da01e2c`).
 
 ## Open work
+
+1. **Histories** (spec-09 History): `history` in sessions and the history reads
+   of spec-06's catalogue, in Python and JavaScript; after the first AdviceOS
+   read milestone and newest-first log reads with `was` in `onto-storage`
+   (`domain/decision:FactHistory+036`).
+2. **Operations** (spec-10): general target reversal, target planning and
+   derived target writability, so that system-held session changes go through
+   source operations; this would replace the JavaScript-only `rootUpdates`
+   (`domain/decision:Operations+030`, `domain/decision:SourceOperations+047`).
+3. **Store migration**: move callers to `onto-storage`, then retire the
+   embedded stores (`domain/decision:ObservationStore+026`).
+
+## Elsewhere
+
+- hexa: a runner for vocabulary examples; onto's `vocabularyConformance()`
+  stands in until hexa has one.

@@ -207,6 +207,12 @@ export class BatchValidator {
 			if (!attr && role) attr = { card: role.card ?? "1", type: { kind: this.facts.types[role.type]?.kind === "entity" ? "entity" : "relation", path: role.type } };
 		}
 		for (const name of rest) {
+			if (attr?.type?.kind === "range" && !this.multi(attr) && (name === "Low" || name === "High")) {
+				// A bound is its own optional scalar slot, with the qualifiers of the range's use.
+				const { one, ...range } = attr;
+				attr = { ...range, card: "?", type: attr.type.element };
+				continue;
+			}
 			const struct = attr?.struct ? this.facts.structs[attr.struct] : undefined;
 			if (!struct) return undefined;
 			attr = struct.fields[name];

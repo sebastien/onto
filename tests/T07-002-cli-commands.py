@@ -49,6 +49,27 @@ def test_check_host_compiles_relative_bindings_without_running_requests(tmp_path
 	assert "duplicate" in onto("check", "--host", str(path))[2]
 
 
+@pytest.mark.parametrize("change,message", [
+	(lambda host: host["reads"]["contact"].pop("bindings"), "read 'contact': missing bindings"),
+	(lambda host: host["reads"]["contact"].pop("input"), "read 'contact': missing input"),
+	(lambda host: host["reads"]["contact"].update(requests={}), "read 'contact': unknown requests"),
+	(lambda host: host["reads"]["contact"].update(input="id"), "read 'contact' input: expected an object"),
+	(lambda host: host["reads"]["contact"]["input"].pop("attr"), "read 'contact' input: missing attr"),
+	(lambda host: host["operations"].update(edit={"effect": "update", "subject": "Crm/Contact"}), "operation 'edit': missing request"),
+	(lambda host: host.update(ontology=3), "ontology: expected a path or an array of paths"),
+])
+def test_check_host_names_the_declaration_and_member_at_fault(tmp_path, change, message):
+	pytest.importorskip("hexa.shapes")
+	for index, name in enumerate(("crm.onto", "read.bind")):
+		(tmp_path / name).write_text(specExample("spec-10-operations", index))
+	host = {"ontology": "crm.onto", "operations": {}, "reads": {"contact": {"input": {"name": "id", "path": "Crm/Contact", "attr": "Id"},
+		"bindings": ["read.bind"], "request": {"path": "/contacts/{id}"}}}}
+	change(host)
+	(tmp_path / "host.json").write_text(json.dumps(host))
+	status, _, err = onto("check", "--host", str(tmp_path / "host.json"))
+	assert status == 1 and message in err
+
+
 def test_fmt_keeps_hand_edited_files_as_written(workspace):
 	# NOTE: The spec examples are laid out: comments, order and record forms stay.
 	for path in ("finance/finance.onto", "finance/statement.obs", "finance/exchange-finance.map", "finance/market-ids.ref"):

@@ -428,6 +428,9 @@ log, report = ops.result(program, result)
 | `views.py` | `HexaViewOperator`, supplier planning, execution, rooted view reports and view reach |
 | `requests.py` | Read and operation request templates filled into `RequestSend` requests, and provenance tokens |
 | `changes.py` | `SourceChange`: direct source changes through an operation's read, body, request and confirmation (spec-10) |
+| `sessions.py` | `SessionViewOperator` and `Session`: store reads beside a system's, notices and changes ([spec-09](spec-09-sessions.md)) |
+| `paging.py` | `SessionCache`: the outputs a session keeps; `PopulationPages`: the pages it holds of system-supplied populations (spec-09) |
+| `host.py` | `checkHost`: compiles a host's JSON catalogue for `onto check --host` (spec-10) |
 | `bundle.py` | `viewBundle` and `operationBundle`: compiled programs, model facts, resolved views and operations as JSON for the JavaScript runtime |
 
 Tests follow the onto convention, `tests/T06-<n>-hexa-<name>.py`, and are skipped
@@ -513,6 +516,7 @@ as Python's did.
 | `views.js` | `ViewOperator`, planning through hexa's `SelectionRequest`, evidence walks and projection |
 | `requests.js` | Read and operation request templates filled into `RequestSend` requests, and provenance tokens |
 | `changes.js`, `writing.js` | `SourceOperator` for direct source changes (spec-10); request bodies written from body bindings, with originals |
+| `sessions.js`, `paging.js` | `Session` and `SessionViewOperator` ([spec-09](spec-09-sessions.md)); the outputs a session keeps, and its pages |
 | `stages.js` | Named stages, program functions and `ClaimsBuilder`, shared by binding and mapping runs |
 | `binding.js`, `mapping.js` | Binding stages and claim emission; mapping unfold, variants and emission |
 | `observations.js`, `print.js` | Merge and reconcile logs; `.obs` text |

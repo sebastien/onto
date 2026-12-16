@@ -48,12 +48,14 @@ export function restoreWire(wire, original, body, changes, spellings) {
 		const parent = fieldAt(original, source.slice(0, -1));
 		const value = Object.hasOwn(changes, key) ? changes[key] : nullable && parent === null ? null : fieldAt(original, source);
 		if (value === null) {
-			const path = nullable ? target.slice(0, -1) : target;
+			// Only a clear, or a parent read as null, collapses the parent: an unrelated edit keeps a null leaf.
+			const path = nullable && (Object.hasOwn(changes, key) || parent === null) ? target.slice(0, -1) : target;
 			place(body, path.slice(0, -1), { [path.at(-1)]: null });
 		} else if (value === undefined) {
 			if (fieldAt(body, target) !== undefined) throw new Error(`operation.wire: unexpected ${key}`);
-			if (target.length > 1 && parent && typeof parent === "object" && !Array.isArray(parent) && !Object.keys(parent).length)
-				place(body, target.slice(0, -1), {});
+			const at = target.slice(0, -1), empty = parent && typeof parent === "object" && !Array.isArray(parent) && !Object.keys(parent).length;
+			if (at.length && (parent === null || empty) && fieldAt(body, at) === undefined)
+				place(body, at.slice(0, -1), { [at.at(-1)]: parent === null ? null : {} });
 		} else if (reference && Object.hasOwn(changes, key)) continue;
 		else if (reference && Number.isSafeInteger(value) && fieldAt(body, target) === String(value))
 			place(body, target.slice(0, -1), { [target.at(-1)]: value });

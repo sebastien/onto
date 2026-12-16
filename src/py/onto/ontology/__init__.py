@@ -76,6 +76,7 @@ from .operations import (
 	ontologyFromJson,
 )
 from .changes import ontologyDiff, printOntologyDiff
+from .overlay import applyOverlay
 
 __all__ = [
 	"Operator",
@@ -148,6 +149,7 @@ __all__ = [
 	"ontologyFromJson",
 	"ontologyDiff",
 	"printOntologyDiff",
+	"applyOverlay",
 ]
 
 # EOF

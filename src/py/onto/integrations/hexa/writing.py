@@ -138,12 +138,15 @@ def restoreWire(wire: dict, original: dict, body: dict, changes: dict, spellings
 		elif nullable and at(original, source[:-1]) == (True, None):
 			found, value = True, None
 		if found and value is None:
-			setField(body, target[:-1] if nullable else target, None)
+			# Only a clear, or a parent read as null, collapses the parent: an unrelated edit keeps a null leaf.
+			collapsed = nullable and (key in changes or at(original, source[:-1]) == (True, None))
+			setField(body, target[:-1] if collapsed else target, None)
 		elif not found:
 			if at(body, target)[0]:
 				raise ValueError(f"operation.wire: unexpected {key}")
-			if len(target) > 1 and at(original, source[:-1]) == (True, {}) and not at(body, target[:-1])[0]:
-				setField(body, target[:-1], {})
+			present, parent = at(original, source[:-1])
+			if len(target) > 1 and present and parent in (None, {}) and not at(body, target[:-1])[0]:
+				setField(body, target[:-1], parent if parent is None else {})
 		elif reference and key in changes:
 			# A changed reference was already encoded by HandleKey.
 			continue

@@ -292,10 +292,16 @@ async function replaySession(item) {
 			requests.push(request);
 			return structuredClone(step.requests[requests.length - 1].answer);
 		};
-		const output = step.op === "open" ? await session.open(step.view, step.seed, step.fields, { now: step.now })
+		const replayed = async () => step.op === "open" ? await session.open(step.view, step.seed, step.fields, { now: step.now })
 			: step.op === "more" ? await session.more(step.population, step.cursor)
 			: step.op === "notice" ? await session.notice(step.notice)
 			: step.op === "changeSource" ? await session.changeSource(step.change, { dryRun: step.dryRun }) : await session.change(step.changes);
+		if (step.error) {
+			// NOTE: A step that failed in Python fails here too, and the next ones go on from the session it left.
+			await expect(replayed(), `step ${index} ${step.op}: Python raised ${JSON.stringify(step.error)}`).rejects.toBeDefined();
+			continue;
+		}
+		const output = await replayed();
 		if (step.op === "changeSource") expect(requests).toEqual(step.requests.map(r => r.request));
 		const where = `step ${index} ${step.op}`;
 		expect(queue.length, `${where}: store calls Python made`).toBe(0);
