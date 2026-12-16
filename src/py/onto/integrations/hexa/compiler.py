@@ -874,9 +874,9 @@ class MappingScopeCompiler:
 				result.append(Segment(name, "verb", owner=current, multi=True, next=other))
 				current = other
 				continue
-			while index < len(steps) and self.source.structOf(attr.type):
+			while index < len(steps) and (child := self.source.lookup(current, f"{member}.{steps[index]}")):
 				member, index = f"{member}.{steps[index]}", index + 1
-				attr = self.source.lookup(current, member)
+				attr = child
 			resolved = self.source.resolveType(attr.type, attr.ann)
 			reference = resolved.kind in ("entity", "relation")
 			result.append(Segment(member, "ref" if reference else "attr", attr, current, isMulti(self.source, attr), resolved.path if reference else None,

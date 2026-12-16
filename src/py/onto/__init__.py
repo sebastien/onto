@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .text import Diagnostic, FormatError, Source
+from .ontology.overlay import applyOverlay
 from .ontology import (
 	Operator as OntologyOperator,
 	Model,
@@ -121,6 +122,7 @@ from .referential import (
 
 __all__ = [
 	"ontologyDiff",
+	"applyOverlay",
 	"printOntologyDiff",
 	"Binding",
 	"BindingDocument",

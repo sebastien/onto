@@ -31,6 +31,7 @@ def attrJson(model: Model, attr: Attr) -> dict:
 	element = resolved.element
 	return {"multi": (attr.card or model.defaultCard) in ("*", "+"), **({"derived": True} if attr.derived else {}),
 		**({"numeric": True} if resolved.builtin in NUMERIC else {}),
+		**({"range": True} if resolved.kind == "range" else {}),
 		**({"numericRange": True} if resolved.kind == "range" and element is not None and element.builtin in NUMERIC else {}),
 		**({"qualifiers": dict(resolved.qualifiers)} if resolved.qualifiers else {}),
 		**({"struct": structure.path} if structure is not None else {}),

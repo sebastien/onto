@@ -26,6 +26,10 @@ The consumer application keeps no copy of CRM data, so these come from each fact
 
 **Decision**: histories, in `docs/specs/spec-09-sessions.md` (History).
 
+Activation waits for the first AdviceOS read milestone and the newest-first
+`was` log contract from `onto-storage`. This lets the session merge both
+holders' streams without extending the deprecated embedded store.
+
 - **Per holder.** Each slot's holder supplies its history:
   - the store, from a newest-first log read of the view's partitions and
     slots, each statement with `was`, the value it replaced (spec-08 Log);

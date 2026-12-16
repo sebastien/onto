@@ -78,7 +78,7 @@ deduplicates their read steps and adds prerequisite reads before any I/O.
 Reads and their input providers are shared across views.
 
 The adapter configures `ViewRead(input, bindings, provides=None, request=None,
-source=None, selects=None, via=None)` per step.
+source=None, selects=None, via=None, checks=None, parameters={})` per step.
 Both `input` and `provides` are `ViewInput(name, path, attr)` values, for
 example `ViewInput("id", "Exchange/Issuer", "Id")`. Steps match on the full
 source attribute, not `name`: a view may call this argument `issuerId`.
@@ -243,7 +243,11 @@ an observation store:
   - Each fact of a report gains its `holder`; a store-held fact also gains its
     `partition` and slot `version`.
 - **Catalogue.** It gains list reads (`ListRead`), and a read may declare page
-  parameters.
+  parameters. A `ViewRead` supplying one paged population can give
+  `parameters={"n": ListPage("number", first=0), "limit": ListPage("size")}`.
+  Use both placeholders in the request query, headers or body. The size is
+  the population hint capped by the declared size maximum. A full response
+  offers a continuation; a short or empty page ends it.
   - `writes` declares source operations (`Operation`, [spec-10](spec-10-operations.md#declaration)):
     an effect, a subject, body bindings used for writing, a request template, a
     preparatory read, arguments, and for creates a response and a key.
@@ -428,7 +432,8 @@ log, report = ops.result(program, result)
 
 Tests follow the onto convention, `tests/T06-<n>-hexa-<name>.py`, and are skipped
 when hexa is not installed. Each `Onto` vocabulary entry is also checked by
-hexa's conformance run over its examples.
+running its examples. Onto uses `vocabularyConformance()` until the Python
+hexa binding supplies its own example runner.
 
 ### Bundles and the JavaScript runtime
 

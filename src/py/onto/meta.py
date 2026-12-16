@@ -34,6 +34,7 @@ Meta/Dimension/Kind = Builtin|Vocabulary|Value|Structure|Range -- Builtin: a typ
 Meta/Concept {layer=Reference}                  -- Something that has attributes or roles: an entity, a facet or a relation
   1 Path Meta/Path {id=key}
   1 Kind Meta/Concept/Kind
+  ? ParticipationCounts Text                    -- Effective L:R counts of a binary relation
   ? Description Text                            -- Doc string of the concept
 
 Meta/Dimension {layer=Reference}                -- A type that values are taken from: a builtin, a named type, or the vocabulary written in an attribute
@@ -50,6 +51,12 @@ Meta/Attribute {layer=Reference}                -- An attribute of a concept, li
   1 IsMultiple Boolean                          -- Several values are accepted
   ? Description Text                            -- Doc string of the attribute
 
+Meta/Field {layer=Reference}                    -- A field of a declared structure
+  1 Path Meta/Path {id=key}
+  1 IsRequired Boolean
+  1 IsMultiple Boolean
+  ? Description Text
+
 Meta/Role {layer=Reference}                     -- A participant of a relation, listed on the relation: a role of an n-ary relation, or an end of a binary relation (named after its type, or Subject and Object)
   1 Path Meta/Path {id=key}                     -- Relation path and role name, e.g. Employment.Employer or Person.knows.Person.Object
   1 IsRequired Boolean                          -- Each instance of the relation has a participant in the role
@@ -57,6 +64,9 @@ Meta/Role {layer=Reference}                     -- A participant of a relation, 
 
 Meta/Concept -hasAttribute/isAttributeOf-> Meta/Attribute 1:*
 Meta/Concept -hasRole/isRoleOf-> Meta/Role 1:*
+Meta/Dimension -hasField/isFieldOf-> Meta/Field 1:*
+Meta/Field -hasDimension/isDimensionOf-> Meta/Dimension *:?
+Meta/Field -refersTo/isReferredToBy-> Meta/Concept *:?
 Meta/Attribute -hasDimension/isDimensionOf-> Meta/Dimension *:? -- Absent when the attribute refers to a concept or its type is not defined yet
 Meta/Attribute -refersTo/isReferredToBy-> Meta/Concept *:? -- The concept whose instances are the attribute's values; absent for an attribute with a dimension
 Meta/Role -refersTo/isReferredToBy-> Meta/Concept *:? -- The concept whose instances take the role
@@ -191,7 +201,9 @@ class MetaWriter:
 		"""Record concept `decl`, its own attributes and, for a relation, its roles."""
 		path = self.path(decl.path)
 		handle = self.handle("concept", path)
-		self.concepts += self.Record(handle, "Concept", [("Path", path), ("Kind", CONCEPT_KINDS[decl.kind]), ("Description", self.Text(decl.doc))])
+		counts = (decl.arrow.counts or self.model.defaultCounts) if decl.arrow else None
+		self.concepts += self.Record(handle, "Concept", [("Path", path), ("Kind", CONCEPT_KINDS[decl.kind]),
+			("ParticipationCounts", self.Text(counts)), ("Description", self.Text(decl.doc))])
 		for attr in decl.attrs:
 			self.attribute(handle, path, attr)
 		for participant in decl.participants:
@@ -207,14 +219,14 @@ class MetaWriter:
 		decl = self.model.get(type.path)
 		return decl.path if decl and decl.kind in CONCEPT_KINDS else None
 
-	def attribute(self, concept: str, conceptPath: str, attr: Attr) -> None:
-		path = f"{conceptPath}.{attr.name}"
-		handle = self.handle("attribute", path)
+	def attribute(self, owner: str, ownerPath: str, attr: Attr, kind: str = "Attribute") -> None:
+		path = f"{ownerPath}.{attr.name}"
+		handle = self.handle(kind.lower(), path)
 		card = attr.card or self.model.defaultCard
-		self.concepts += self.Record(handle, "Attribute", [
+		self.concepts += self.Record(handle, kind, [
 			("Path", path), ("IsRequired", self.Flag(card in ("1", "+"))), ("IsMultiple", self.Flag(card in MULTI)), ("Description", self.Text(attr.doc)),
 		])
-		self.links.append(f"{concept} hasAttribute {handle}")
+		self.links.append(f"{owner} has{kind} {handle}")
 		dimension = self.dimension(attr.type, path)
 		if dimension:
 			self.links.append(f"{handle} hasDimension {dimension}")
@@ -235,7 +247,9 @@ class MetaWriter:
 		"""The observations document."""
 		for decl in sorted(self.ontology.decls, key=lambda decl: decl.path):
 			if decl.kind == "type":
-				self.named(decl)
+				owner = self.named(decl)
+				for field in decl.fields or []:
+					self.attribute(owner, self.path(decl.path), field, "Field")
 			elif decl.kind in CONCEPT_KINDS:
 				self.concept(decl)
 		for handle, target in self.references:
@@ -279,7 +293,7 @@ def metaObservations(ontology: Ontology) -> str:
 
 RE_RECORD = re.compile(rf"^(\S+):{META_DOMAIN}/(\w+)$")
 RE_PATH = re.compile(r"^  Path (\S+)$")
-META_RECORDS = ("Concept", "Attribute", "Role", "Dimension")
+META_RECORDS = ("Concept", "Attribute", "Field", "Role", "Dimension")
 
 
 def metaHandles(ontology: Ontology, text: str | None = None) -> set[tuple[str, str]]:

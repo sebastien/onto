@@ -10,9 +10,9 @@ import { Model } from "./model.js";
 import { checkedDocument, requestFor, writeRequest } from "./requests.js";
 import { cleanValue, named } from "./stages.js";
 import { typed } from "./types.js";
-import { handleOf, isAbsent, jsonEqual } from "./values.js";
+import { canonicalNumber, handleOf, isAbsent, jsonEqual } from "./values.js";
 import { handleKey } from "./vocabulary.js";
-import { loadWriter, writeBody } from "./writing.js";
+import { loadWriter, restoreWire, writeBody } from "./writing.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -109,7 +109,13 @@ function prepare(operations, change) {
 			if (!Number.isSafeInteger(key) || (subject.handle && handleOf(op.subject, key) !== subject.handle)) throw new Error("operation.subject: invalid integer");
 		}
 	}
-	return { selected, changes, seen, key, handle: handleOf(op.subject, key), args };
+	const spellings = Object.create(null);
+	for (const operation of selected) for (const slot of operation.wire?.numbers ?? []) {
+		if (typeof changes[slot] !== "string") continue;
+		spellings[slot] = changes[slot];
+		changes[slot] = canonicalNumber(changes[slot]);
+	}
+	return { selected, changes, seen, key, handle: handleOf(op.subject, key), args, spellings };
 }
 
 /** Bind `document` to records by source handle, each value beside its original wire value; `null` when incomplete or ambiguous. */
@@ -162,16 +168,30 @@ export class SourceOperator {
 	}
 
 	/** The records of `op`'s preparatory read for `key`: empty for an absent record, `null` when the read cannot tell. */
-	async read(op, key) {
+	async read(op, key, supplied) {
 		const read = this.reads[op.read];
 		let document;
 		if (read.request) {
-			const request = requestFor(read, key), answer = await exchange(this.effects, request);
+			const request = requestFor(read, key), answer = supplied ?? await exchange(this.effects, request);
 			if (answer.status === 404) return new Map();
 			if (!(answer.status >= 200 && answer.status < 300)) return null;
 			document = checkedDocument(read, op.read, key, request, answer, this.access).document;
 		} else document = await run(this.effects, fetchDocument, op.read, key);
-		return bind(this.effects, read.bindings.map(id => this.programs[id]), document);
+		const records = await bind(this.effects, read.bindings.map(id => this.programs[id]), document);
+		const row = op.wire && records?.get(handleOf(op.subject, key));
+		if (row) row.original = document;
+		return records;
+	}
+
+	/** Dry-run a single update against the host's fresh HTTP answer without installing a transport. */
+	async planUpdate(change, answer) {
+		if (change.effect !== "update" || !Number.isInteger(answer?.status))
+			throw new Error("operation.update: expected an update and a preparatory response");
+		const input = prepare(this.operations, change), [op] = input.selected;
+		if (input.selected.length !== 1 || !this.reads[op.read]?.request)
+			throw new Error("operation.update: expected one operation with an HTTP read");
+		const result = await this.execute(op, input, input.changes, true, answer);
+		return { operation: op.name, slots: Object.keys(input.changes), ...result };
 	}
 
 	/** Plan (`dryRun`) or run `change`, answering `{operations}` in execution order, each with its status. */
@@ -187,10 +207,10 @@ export class SourceOperator {
 	}
 
 	/** Run one operation for its `changes` (spec-10 "Running an update"): read, check, write, send and confirm. */
-	async execute(op, { handle, key, seen, args }, changes, dryRun) {
+	async execute(op, { handle, key, seen, args, spellings }, changes, dryRun, answerFromHost) {
 		const create = op.effect === "create", remove = op.effect === "delete";
 		for (let attempt = 0; attempt < 2; attempt++) {
-			const records = create ? new Map([[handle, { type: op.subject, values: {}, raw: {} }]]) : await this.read(op, key);
+			const records = create ? new Map([[handle, { type: op.subject, values: {}, raw: {} }]]) : await this.read(op, key, dryRun ? answerFromHost : undefined);
 			if (!records) return { status: "uncertain" };
 			const row = records.get(handle);
 			if (!row || row.type !== op.subject || (Object.hasOwn(row.values, op.recordKey) && String(row.values[op.recordKey]) !== String(key)))
@@ -205,6 +225,7 @@ export class SourceOperator {
 			const values = { ...op.arguments, ...args, ...current, ...assigned };
 			if (!create) values[op.recordKey] = key;
 			if (op.body.length) values.body = await writeBody(this.effects, op.body, records, handle, assigned);
+			if (op.wire) restoreWire(op.wire, row.original, values.body, assigned, spellings);
 			const request = writeRequest(op.request, values);
 			if (dryRun) return { status: "planned", request };
 			const answer = await exchange(this.effects, request), status = answer.status;

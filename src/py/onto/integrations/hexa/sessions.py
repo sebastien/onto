@@ -3,7 +3,7 @@ each slot's holder (spec-09 Sessions).
 
 A `SessionViewOperator` plans a view as `HexaViewOperator` does for its system, then gives the obligations on slots the
 store holds to store reads of the partition kinds that reach them. A `Session` keeps the state of the view it opened and
-routes a change set: the store's slots to their home partitions, the system's to its operations (spec-10; read-only here).
+routes store changes to home partitions and direct source changes to declared operations (spec-10).
 """
 
 from __future__ import annotations
@@ -13,16 +13,18 @@ from copy import deepcopy
 import json
 import uuid
 from collections import defaultdict
+from dataclasses import replace
 from typing import Any
 
-from ...handles import sourceQualifiedHandle
+from ...handles import derivedHandle, handleKey, sourceQualifiedHandle
 from ...observations.model import Observations, claimSlot, referenceHandles
 from ...observations.rooted import Evidence
 from ...ontology.rooted import Field, RootedView
 from ...store.origins import ORIGIN_SHARED, ORIGIN_STORE, RE_ELEMENT_KEY, elementPath, holds, isA, originOf, related
 from ...store.runtime import StoreError
 from .bundle import SESSION_BUNDLE_FORMAT, viewBundle
-from .catalogue import ListKeys
+from .catalogue import ListFilter, ListKeys, ListRead
+from .requests import requestFor
 from .views import HexaViewOperator, ReadOutcome, ViewReadError, readWaves
 
 # -----------------------------------------------------------------------------
@@ -168,24 +170,28 @@ class SessionViewOperator(HexaViewOperator):
 			alias, field = projection.population, projection.field
 			holder = holders[spelling] = self.fieldHolder(rooted.populations[alias].type, field)
 			attr = None if field.relation else self.targetModel.lookup(field.owner, field.member)
-			writable[spelling] = holder == self.storeName and not (attr is not None and attr.derived)
-			if holder != self.storeName:
+			mixed = alias in matched and matched[alias][2] != alias and holder == self.system and holds(
+				self.bundle, ORIGIN_STORE, rooted.populations[alias].type, {"rel": field.relation} if field.relation else {"p": field.member})
+			writable[spelling] = (holder == self.storeName or mixed) and not (attr is not None and attr.derived)
+			if holder != self.storeName and not mixed:
 				continue
 			if keyed := self.keyedHolders(rooted.populations[alias].type, field):
 				keyedHolders[spelling] = keyed
 			supplier = select(alias, field.member)
 			path = result["paths"][spelling]
 			for hop, route in zip(rooted.paths[path.get("objectPopulation") or alias], path["hops"], strict=True):
-				if route["supplier"] is not None or hop.test is not None:
+				if hop.test is not None:
 					continue
 				# NOTE: A member's own link is selected with it; a parent's link, with the parent.
 				owner = hop.population if hop.reverse else hop.parent
-				if self.fieldHolder(rooted.populations[owner].type, hop.field) == self.storeName:
+				if route["supplier"] and owner in matched and matched[owner][2] != owner and hop.reverse:
+					route["supplier"] = [route["supplier"], select(owner, hop.field.relation or hop.field.member)]
+				elif route["supplier"] is None and self.fieldHolder(rooted.populations[owner].type, hop.field) == self.storeName:
 					route["supplier"] = select(owner, hop.field.member if not hop.field.relation else hop.field.relation)
 					if hop.population in matched:
 						select(hop.population, "exists")
 			# NOTE: A field whose keyed elements a system fills keeps that system's supplier beside the store's.
-			systemSupplier = result["fields"][spelling] if spelling in keyedHolders else None
+			systemSupplier = result["fields"][spelling] if mixed or spelling in keyedHolders else None
 			result["fields"][spelling] = ([systemSupplier, supplier] if supplier else systemSupplier) if systemSupplier else supplier
 			if supplier is None:
 				unhomed.add(spelling)
@@ -207,7 +213,9 @@ class SessionViewOperator(HexaViewOperator):
 
 	async def plan(self, view: str, seed: dict, fields: list[str] | None = None) -> dict:
 		"""Plan a view's system reads and store reads, with each field's holder and writability."""
-		result = self.storePlan(view, fields, await super().plan(view, seed, fields))
+		result = await super().plan(view, seed, fields)
+		self.populationReads(self.views[view], result, {})
+		result = self.storePlan(view, fields, result)
 		result["steps"] = result["steps"] + result.pop("storeSteps")
 		return result
 
@@ -249,6 +257,72 @@ class SessionViewOperator(HexaViewOperator):
 				owners.append((step, anchor))
 		return reads, owners
 
+	def storeAnswers(self, reads, cache):
+		"""Batch only missing selections; retain the answers in request order."""
+		held = cache["store"] if cache is not None else {}
+		keys = [json.dumps(read, sort_keys=True) for read in reads]
+		if cache and "saved" in cache:
+			held.update({k: cache["saved"][k] for k in keys if k in cache["saved"]})
+		missing = [read for read, key in zip(reads, keys) if key not in held]
+		if missing:
+			answers = self.access.storeRead({"reads": missing})["results"]
+			held.update(zip([k for k in keys if k not in held], answers, strict=True))
+		return [held[key] for key in keys]
+
+	def populationReads(self, rooted, planned, depths):
+		"""Resolve a page hint through the hop that supplies its population."""
+		suppliers, requests = defaultdict(dict), {}
+		for path in planned["paths"].values():
+			for hop, route in zip(rooted.paths[path.get("objectPopulation") or path["population"]], path["hops"]):
+				name, alias = route["supplier"], hop.population
+				if name and alias in rooted.pages and hop.test is None:
+					suppliers[name][alias] = rooted.pages[alias]
+		for step in planned["steps"]:
+			name = step["step"]
+			read = self.reads[name]
+			if isinstance(read, ListRead) or not read.parameters:
+				continue
+			if len(suppliers[name]) != 1:
+				raise ValueError(f"{name}: a paged request must supply one paged population")
+			alias, size = next(iter(suppliers[name].items()))
+			limit = next(p.max for p in read.parameters.values() if p.part == "size")
+			size = suppliers[name][alias] = min(size, limit or size)
+			requests[name] = [{k: p.first + i if p.part == "number" else size for k, p in read.parameters.items()}
+				for i in range(depths.get((alias, name), 1))]
+			if not step["requires"]:
+				step.update(requestFor(read, planned["seed"][rooted.input.name], requests[name][0]))
+		return suppliers, requests
+
+	def pageOutput(self, rooted, suppliers, depths, pages, name, output, index):
+		"""Keep the requested prefix of a whole system response before following its keys."""
+		if output["status"] != "ok":
+			return output
+		for alias, size in suppliers.get(name, {}).items():
+			sources = {s.scope.source for s in self.scopes if self.targetModel.isA(s.scope.target, rooted.populations[alias].type)}
+			logs = output["logs"]
+			rows = list(dict.fromkeys(c["s"] for log in logs for c in log.claims if c.get("s") and log.instances[c["s"]]["type"] in sources))
+			depth = depths.get((alias, name), 1)
+			end = depth * size
+			read = self.reads[name]
+			if not isinstance(read, ListRead) and read.parameters:
+				if index % depth == depth - 1 and len(rows) == size:
+					pages.setdefault(alias, {})[name] = {"step": name, "after": end}
+				if len(rows) > size:
+					raise ValueError(f"{name}: response exceeds requested page size")
+				continue
+			if len(rows) <= end:
+				continue
+			pages.setdefault(alias, {})[name] = {"step": name, "after": end}
+			hidden = set(rows[end:])
+			logs = [replace(log, instances={k: v for k, v in log.instances.items() if k not in hidden},
+				claims=[c for c in log.claims if c.get("s") not in hidden], retractions=[c for c in log.retractions if c.get("s") not in hidden]) for log in logs]
+			output = {**output, "logs": logs}
+			if read.provides:
+				state = self.sourceState(logs)
+				discover = getattr(self.access, "discover", self.discoverKeys)
+				output["discovered"] = list(discover(state, read.provides))
+		return output
+
 	async def runReads(self, view: str, seed: dict, fields: list[str] | None = None, now: str | None = None, **options):
 		"""Run the store reads of the first wave, the system's reads, then the later store reads, and keep each claim
 		from its slot's holder (spec-09 "Reads and waves")."""
@@ -258,8 +332,11 @@ class SessionViewOperator(HexaViewOperator):
 		early = planned["root"]["handle"]
 		first = [step for step in self.storePlan(view, fields, copy.deepcopy(planned))["storeSteps"] if step["wave"] == 0] if early else []
 		reads, owners = self.storeRequests(first, lambda step: [early])
-		answers = self.access.storeRead({"reads": reads})["results"] if reads else []
-		result, state, outcomes = await super().runReads(view, seed, fields, now, planned=planned, **options)
+		answers = self.storeAnswers(reads, options.get("cache"))
+		pages, depths = {}, options.pop("depths", {})
+		suppliers, requests = self.populationReads(rooted, planned, depths)
+		page = lambda name, output, index: self.pageOutput(rooted, suppliers, depths, pages, name, output, index)
+		result, state, outcomes = await super().runReads(view, seed, fields, now, planned=planned, pageOutput=page, requests=requests, **options)
 		result = self.storePlan(view, fields, result)
 		# NOTE: A list view's rows each anchor their partitions, read once its list read gave them (spec-09 "Rows").
 		roots = [row["handle"] for row in result["rows"]] if "rows" in result else [result["root"]["handle"]] if result["root"]["handle"] else []
@@ -274,48 +351,60 @@ class SessionViewOperator(HexaViewOperator):
 
 		done = {step["step"] for step in first}
 		later, laterOwners = self.storeRequests([step for step in result["storeSteps"] if step["step"] not in done], anchorsOf)
-		answers += self.access.storeRead({"reads": later})["results"] if later else []
+		answers += self.storeAnswers(later, options.get("cache"))
 		reads, owners = reads + later, owners + laterOwners
 		claims = [claim for claim in state.claims if self.claimHolder(claim, state.instances) in (self.system, None)]
 		offAuthority = [claim for claim in state.claims if self.claimHolder(claim, state.instances) not in (self.system, None)]
-		instances = dict(state.instances)
 		ordinal = max((claim["n"] for claim in state.claims), default=0)
-		versions, homes, pages = {}, {}, {}
-		for (step, anchor), read, answer in zip(owners, reads, answers):
-			call = {"step": step["step"], "partition": read["partition"]}
-			if "error" in answer:
-				status = "empty" if answer.get("status") == 404 else "unavailable"
-				outcomes[step["step"]].append(ReadOutcome({anchor}, status))
-				result["calls"].append({**call, "status": status})
-				if status == "unavailable":
-					result["gaps"].append({**call, "reason": f"Store.{answer['error']}"})
-				continue
-			outcomes[step["step"]].append(ReadOutcome({anchor}, "ok"))
-			result["calls"].append({**call, "status": "ok", "head": answer["head"], "generation": answer.get("generation", 1)})
-			data = answer["observations"]
-			for handle, item in data["instances"].items():
-				instances.setdefault(handle, {"type": item["type"]})
-			for claim in data["claims"]:
-				ordinal += 1
-				claim = {**claim, "n": ordinal}
-				homes[self.subjectOf(claim)] = read["partition"]
-				(claims if self.claimHolder(claim, instances) == self.storeName else offAuthority).append(claim)
-			versions.update({slotKey(slot): slot["version"] for slot in answer["versions"]})
-			for population, cursor in answer.get("pages", {}).items():
-				alias = next(alias for alias, (kind, name, _) in self.matched(rooted).items() if kind == step["partitionKind"] and name == population)
-				pages.setdefault(alias, {})[step["step"]] = cursor
 		result["steps"] = result["steps"] + result.pop("storeSteps")
-		result["store"] = {"versions": versions, "homes": homes}
+		result["store"] = {"versions": {}, "homes": {}, "ordinal": ordinal}
 		result["pages"] = pages
 		result["offAuthority"] = offAuthority
-		return result, Observations(state.obs, state.sources, instances, claims, [], state.diagnostics), outcomes
+		state = Observations(state.obs, state.sources, dict(state.instances), claims, [], state.diagnostics)
+		for (step, anchor), read, answer in zip(owners, reads, answers):
+			self.addStore(result, state, outcomes, step, anchor, read, answer)
+		return result, state, outcomes
+
+	def addStore(self, result, state, outcomes, step, anchor, read, answer):
+		"""Accumulate one selection, preserving its generation and snapshot for continuation."""
+		call = {"step": step["step"], "partition": read["partition"]}
+		status = "ok" if "error" not in answer else "empty" if answer.get("status") == 404 else "unavailable"
+		outcomes[step["step"]].append(ReadOutcome({anchor}, status))
+		if status != "ok":
+			result["calls"].append({**call, "status": status})
+			if status == "unavailable":
+				result["gaps"].append({**call, "reason": f"Store.{answer['error']}"})
+			return
+		store, data = result["store"], answer["observations"]
+		generation = answer.get("generation", 1)
+		result["calls"].append({**call, "status": status, "head": answer["head"], "generation": generation})
+		for handle, item in data["instances"].items():
+			state.instances.setdefault(handle, {"type": item["type"]})
+		for claim in data["claims"]:
+			store["ordinal"] += 1
+			claim = {**claim, "n": store["ordinal"]}
+			store["homes"][self.subjectOf(claim)] = read["partition"]
+			(state.claims if self.claimHolder(claim, state.instances) == self.storeName else result["offAuthority"]).append(claim)
+		store["versions"].update({slotKey(slot): slot["version"] for slot in answer["versions"]})
+		for population, after in answer.get("pages", {}).items():
+			matched = self.matched(self.views[result["view"]])
+			alias = next(alias for alias, (kind, name, _) in matched.items() if kind == step["partitionKind"] and name == population)
+			pages = result["pages"].setdefault(alias, {})
+			key = step["step"] if step["step"] not in pages else f"{step['step']}:{anchor}"
+			pages[key] = {**call, "generation": generation, "asOf": read.get("asOf", answer["head"]), "after": after}
 
 	async def open(self, view: str, seed: dict, fields: list[str] | None = None, now: str | None = None, **options) -> tuple[dict, Observations]:
 		"""A view's report, with each fact's holder, partition and version, and the state it was projected from."""
 		result, state, outcomes = await self.runReads(view, seed, fields, now, **options)
+		return self.projectSession(result, state, outcomes), state
+
+	def projectSession(self, result, state, outcomes):
+		"""Project the held pages without changing reports already returned."""
+		result = {**result, "pages": deepcopy(result["pages"]), "calls": list(result["calls"]), "gaps": list(result["gaps"]),
+			"offAuthority": list(result["offAuthority"])}
 		result["format"] = "onto.view-report/1"
 		result["facts"], result["coverage"] = self.project(state, result, outcomes)
-		rooted = self.views[view]
+		rooted = self.views[result["view"]]
 		store = result.pop("store")
 		for fact in result["facts"]:
 			field = rooted.selections[rooted.select([fact["field"]])[fact["field"]]].field
@@ -328,7 +417,7 @@ class SessionViewOperator(HexaViewOperator):
 				slot = {"s": fact["subject"], "p": member, **({"ctx": fact["ctx"]} if "ctx" in fact else {})}
 				fact["partition"] = store["homes"].get(fact["subject"])
 				fact["version"] = store["versions"].get(slotKey(slot), 0)
-		return result, state
+		return result
 
 	async def report(self, view: str, seed: dict, fields: list[str] | None = None, now: str | None = None, **options) -> dict:
 		"""Explain the reads and facts of a view, each fact with its holder, and the store's with partition and version."""
@@ -404,8 +493,81 @@ class Session:
 
 	async def open(self, view: str, seed: dict, fields: list[str] | None = None, **options) -> dict:
 		"""Read a view and keep its state."""
+		cache = options.pop("cache", {"previous": {}, "store": {}, "system": {}})
+		depths = options.get("depths", {})
+		result, state, outcomes = await self.operator.runReads(view, seed, fields, cache=cache, **options)
+		cache.pop("previous")
+		self.cache, self.continued, self.depths = cache, [], depths
+		self.report = self.operator.projectSession(result, state, outcomes)
 		self.opened = (view, seed, fields, options)
-		self.report, self.state = await self.operator.open(view, seed, fields, **options)
+		self.result, self.state, self.outcomes = result, state, outcomes
+		return self.report
+
+	def affected(self, name, value, output, records, kinds):
+		"""List membership can change even when the changed record wasn't on the page."""
+		read = self.operator.reads[name]
+		if isinstance(read, ListRead):
+			types = {read.rows} | {p.of for key, p in read.parameters.items() if isinstance(p, ListFilter) and key in value["parameters"]}
+			index = value.get("keys", {}).get("index")
+			return any(r["type"] in types for r in records) or any(i["name"] == index and i["kind"] in kinds for i in self.operator.bundle["indexes"])
+		for record in records:
+			type, key = record["type"], record["key"]
+			if type == read.input.path and str(key) == str(value):
+				return True
+			handle = derivedHandle(type, str(key))
+			if any(log.instances.get(handle, {}).get("type") == type for log in output.get("logs", [])):
+				return True
+		return False
+
+	async def notice(self, notice: Json) -> Json:
+		"""Invalidate affected reads, then rebuild the view up to its held page depths."""
+		if "records" not in notice and "partitions" not in notice and callable(translate := getattr(self.operator.access, "noticeRecords", None)):
+			notice = {"records": translate(notice)}
+		records, partitions = notice.get("records", []), set(notice.get("partitions", []))
+		kinds = {p.split("/", 1)[0] for p in partitions}
+		system, store = self.cache["system"], self.cache["store"]
+		previous = {k: v for k, v in system.items() if not self.affected(k[0], json.loads(k[1]), v, records, kinds)}
+		held = {k: v for k, v in store.items() if json.loads(k)["partition"] not in partitions}
+		if len(previous) == len(system) and len(held) == len(store):
+			return self.report
+		return await self.refresh(previous, held, self.depths)
+
+	async def refresh(self, previous, held, depths):
+		view, seed, fields, options = self.opened
+		continued = self.continued
+		await self.open(view, seed, fields, cache={"previous": previous, "saved": held, "store": {}, "system": {}}, **{**options, "depths": depths})
+		for population, partition in continued:
+			cursor = next((c for c in self.result["pages"].get(population, {}).values() if c.get("partition") == partition), None)
+			if cursor:
+				await self.more(population, cursor)
+		self.cache.pop("saved")
+		return self.report
+
+	async def more(self, population: str, cursor: Json) -> Json:
+		"""Continue one supplier, retaining the other pages already held."""
+		pages = self.result["pages"].get(population, {}) if self.opened else {}
+		key = next((key for key, held in pages.items() if held == cursor), None)
+		if key is None:
+			raise ValueError("Unknown or expired population cursor")
+		if "partition" not in cursor:
+			depths = {**self.depths, (population, key): self.depths.get((population, key), 1) + 1}
+			return await self.refresh(self.cache["system"], self.cache["store"], depths)
+		step = next(s for s in self.result["steps"] if s["step"] == cursor["step"])
+		name = self.operator.matched(self.operator.views[self.result["view"]])[population][1]
+		entry = next(item for item in step["select"] if item.get("population") == name)
+		read = {k: cursor[k] for k in ("partition", "generation", "asOf")}
+		read["select"] = [{**entry, "page": {**entry["page"], "after": cursor["after"]}}]
+		answer, = self.operator.storeAnswers([read], self.cache)
+		if "error" not in answer:
+			self.continued.append((population, read["partition"]))
+		else:
+			self.cache["store"].pop(json.dumps(read, sort_keys=True))
+		if "error" not in answer or answer.get("status") == 410:
+			del pages[key]
+			if not pages:
+				del self.result["pages"][population]
+		self.operator.addStore(self.result, self.state, self.outcomes, step, read["partition"].split("/", 1)[1], read, answer)
+		self.report = self.operator.projectSession(self.result, self.state, self.outcomes)
 		return self.report
 
 	def homes(self, statements: list[Json], types: dict[str, str]) -> tuple[dict[str, tuple[str, str]], dict[str, tuple[str, Json | None]]]:
@@ -516,10 +678,21 @@ class Session:
 		values = {slotKey(claim): claim["v"] for claim in claims if "v" in claim}
 		return [slot | ({"v": values[slotKey(slot)]} if slotKey(slot) in values else {}) for slot in moved]
 
+	async def changeSource(self, change: Json, *, dryRun: bool = False) -> Json:
+		"""Run a direct source change and refresh the cached reads it may have changed."""
+		result = await self.operator.changeSource(change, dryRun=dryRun)
+		if self.opened and not dryRun:
+			subject = change.get("subject", {})
+			key = handleKey(subject["handle"], change["type"]) if "handle" in subject else subject.get("key")
+			records = [{"type": change["type"], "key": op.get("key", key)} for op in result["operations"]
+				if op["status"] in ("applied", "uncertain", "unconfirmed")]
+			if records:
+				await self.notice({"records": records})
+		return result
+
 	async def change(self, changes: Json) -> Json:
 		"""Route a change set (spec-09 "Changes"): store-held statements to their home partitions, one batch per partition;
-		system-held ones are read-only until the system declares operations (spec-10). After applying, the session
-		reads its view again."""
+		system-held slots use `changeSource` in the direct-write milestone (spec-10)."""
 		operator, bundle = self.operator, self.operator.bundle
 		state = self.state.instances if self.state else {}
 		types = {handle: item["type"] for handle, item in state.items()} | {handle: item["type"] for handle, item in changes.get("instances", {}).items()}
@@ -555,9 +728,8 @@ class Session:
 					outcome = {"result": "rejected", "partition": partition, "reason": error.details.get("check", error.error)}
 			for index in indexes:
 				results[index] = outcome
-		if self.opened and any(result.get("result") == "applied" for result in results):
-			view, seed, fields, options = self.opened
-			await self.open(view, seed, fields, **options)
+		if self.opened and (partitions := [p for p, indexes in groups.items() if results[indexes[0]]["result"] == "applied"]):
+			await self.notice({"partitions": partitions})
 		return {"statements": [{key: statement[key] for key in SLOT_KEYS if key in statement} | result for statement, result in zip(statements, results)]}
 
 

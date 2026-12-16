@@ -82,14 +82,21 @@ GLOBAL_OPTIONS = (
 )
 LENIENT = Option(("--lenient",), "Read observations in lenient mode: invalid statements become gaps (spec-02)")
 KIND = Option(("--kind",), "Kind of a '-' (standard input) argument", "KIND", KINDS)
+RUN_OPTIONS = (
+	Option(("--src",), "Source token of the documents; {path} and {stem} name each document (default: its path)", "TOKEN"),
+	Option(("--impl",), "Python module providing IMPLEMENTATIONS (repeatable)", "MODULE", repeat=True, default=[]),
+	Option(("--at",), "Run time recorded on the claims (default: now)", "TIME"),
+	Option(("--max-nodes",), "Largest input hexa accepts, in nodes (default: hexa's limit)", "N"),
+	Option(("--strict",), "Report values that could not be produced as errors (exit 1)"),
+)
 
 COMMANDS = (
 	Command(
-		"check", "Files", "[FILE...]",
+		"check", "Files", "[FILE...] [--host FILE]",
 		"Validate files with their context",
 		"Parse and validate files, loading the ontologies, function libraries and referentials they name from "
 		"the workspace. Prints diagnostics and a summary. Without FILE, checks every file of the workspace.",
-		(Argument("files", "*"),), (LENIENT, KIND),
+		(Argument("files", "*"),), (LENIENT, KIND, Option(("--host",), "Compile a JSON operation catalogue without executing requests", "FILE")),
 		("onto check", "onto check finance/exchange-finance.map", "onto check --json statement.obs"),
 	),
 	Command(
@@ -132,6 +139,15 @@ COMMANDS = (
 		(Argument("files", "+"),),
 		(Option(("--format",), "Snapshot representation", "FORMAT", ("json", "onto"), default="json"),),
 		("onto snap core.onto finance.onto > baseline.json", "onto snap core.onto finance.onto --format onto"),
+	),
+	Command(
+		"overlay", "Files", "BASE OVERLAY... [--ids | --json]",
+		"Apply reviewed types, refinements and facet moves to an ontology",
+		"Read a text ontology or JSON snapshot and apply all overlays together. Print normalized text, "
+		"the identity sidecar with --ids, or the model including IDs with --json.",
+		(Argument("base"), Argument("overlays", "+")),
+		(Option(("--ids",), "Print the identity sidecar"),),
+		("onto overlay finance.onto review.overlay",),
 	),
 	Command(
 		"diff", "Files", "[BEFORE AFTER] [--before FILE...] [--after FILE...]",
@@ -204,6 +220,18 @@ COMMANDS = (
 		("onto reverse exchange-finance.map",),
 	),
 	Command(
+		"formats", "Mappings", "update FILE.bind DOCUMENT... [-w] [--strict] [--approve]",
+		"Learn field formats from a binding run",
+		"Print the updated .formats sidecar, combining existing counts with this run and preserving pins. "
+		"Use -w to replace the file. In strict mode a change of chosen format requires --approve.",
+		(Argument("action", None, ("update",)), Argument("file"), Argument("inputs", "+")),
+		RUN_OPTIONS + (
+			Option(("-w", "--write"), "Atomically replace the binding's .formats file"),
+			Option(("--approve",), "Approve changes of chosen formats in strict mode"),
+		),
+		("onto formats update exchange.bind feed.json", "onto formats update exchange.bind feed.json -w --strict --approve"),
+	),
+	Command(
 		"run", "Mappings", "FILE.bind DOCUMENT... | FILE.map STATE.obs... [--src TOKEN] [--impl MODULE] [--strict]",
 		"Run a binding over documents, or a mapping over observations, once",
 		"Run a binding over source documents (JSON, or CSV for a format=csv binding), or a mapping over the "
@@ -213,13 +241,8 @@ COMMANDS = (
 		"warnings; --strict makes them errors. --impl names the Python modules implementing the functions the file "
 		"calls, as for 'fn test'.",
 		(Argument("file"), Argument("inputs", "+")),
-		(
-			Option(("--src",), "Source token of the documents; {path} and {stem} name each document (default: its path)", "TOKEN"),
-			Option(("--impl",), "Python module providing IMPLEMENTATIONS (repeatable)", "MODULE", repeat=True, default=[]),
-			Option(("--at",), "Run time recorded on the claims (default: now)", "TIME"),
-			Option(("--max-nodes",), "Largest input hexa accepts, in nodes (default: hexa's limit)", "N"),
+		RUN_OPTIONS + (
 			Option(("--report",), "Write what the run could not produce to FILE, as JSON: {format, gaps: [{target, reason, src, location, handle}]}", "FILE"),
-			Option(("--strict",), "Report values that could not be produced as errors (exit 1)"),
 			LENIENT,
 		),
 		("onto run exchange.bind feed.json", "onto run exchange.bind feed.json --src feed:instruments > exchange.obs",

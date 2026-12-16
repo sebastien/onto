@@ -16,7 +16,7 @@ from onto.handles import sourceQualifiedHandle  # noqa: E402
 from onto.handles import handleKey, sourceParts  # noqa: E402
 from onto.integrations.hexa import ListDirection, ListFilter, ListKeys, ListPage, ListRead, ListSearch, ListSort, ViewDocument, ViewRead  # noqa: E402
 from onto.integrations.hexa.operations import HexaMappingOperator  # noqa: E402
-from onto.integrations.hexa.sessions import SessionViewOperator, keyQuery, sessionBundle  # noqa: E402
+from onto.integrations.hexa.sessions import Session, SessionViewOperator, keyQuery, sessionBundle  # noqa: E402
 from onto.store.runtime import ObservationStore  # noqa: E402
 from onto.ontology import ViewInput  # noqa: E402
 
@@ -125,6 +125,20 @@ def report(operator, query: dict, fields: list[str] | None = None) -> dict:
 # TESTS
 #
 # -----------------------------------------------------------------------------
+
+
+def testNoticesIncludeRowsOutsideTheCurrentListAndNewIndexMatches():
+	operator, requests, store = keyed()
+	confirm(store, "c-21")
+	item = Session(operator)
+	query = {"filter": {"field": CONFIRMED, "eq": True}}
+	asyncio.run(item.open("ClientList", {"contactIds": query}, [SURNAME]))
+	asyncio.run(item.notice({"records": [{"type": "Crm/Contact", "key": "not-on-page"}]}))
+	assert len(requests) == 2
+	confirm(store, "c-22")
+	report = asyncio.run(item.notice({"partitions": [f"Client/{handle('c-22')}"]}))
+	assert len(requests) == 3
+	assert [row["key"] for row in report["rows"]] == ["c-21", "c-22"]
 
 
 def testAQueryCompilesToTheListReadsParameters() -> None:

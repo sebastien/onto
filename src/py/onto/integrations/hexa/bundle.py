@@ -289,6 +289,7 @@ def catalogueJson(catalogue) -> dict:
 		reads[step] = {"input": inputJson(read.input), **({"provides": inputJson(read.provides)} if read.provides else {}), "bindings": keys,
 			"bindingNames": [binding.header.get("name", binding.ontology) for binding in read.bindings],
 			**({"checks": read.checks} if read.checks else {}),
+			**({"parameters": {k: listParameterJson(p) for k, p in read.parameters.items()}} if not isinstance(read, ListRead) and read.parameters else {}),
 			**({"request": requestTemplate(read)} if read.request is not None else {}), **({"source": read.source} if read.source is not None else {}),
 			**({"list": {"rows": read.rows, **({"total": read.total} if read.total else {}), **({"absent": read.absent} if read.absent != "omit" else {}),
 				"parameters": {key: listParameterJson(item) for key, item in read.parameters.items()}}} if isinstance(read, ListRead) else {})}
@@ -312,6 +313,7 @@ def catalogueJson(catalogue) -> dict:
 			"nested": nested, "selects": {member: sorted(values) for (kind, member), values in selects.items() if kind == op.subject},
 			"read": op.read, "arguments": op.arguments, "request": op.request, "conflict": op.conflict, "types": types,
 			"slots": sorted(program.slots), "unread": sorted(program.unread),
+			**({"wire": program.wire} if program.wire else {}),
 			"body": [writeProgramJson(catalogue.binder, body) for body in program.body],
 			"response": [register(binding) for binding in program.response]})
 	return result

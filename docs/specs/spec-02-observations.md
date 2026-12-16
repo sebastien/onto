@@ -369,6 +369,16 @@ are in different slots: they never supersede or conflict with each other.
   without a conflict. Disjoint dates still conflict on overlapping validity.
   Precision never overrides the source and time rules for supersession.
 
+### Separate range bounds
+
+`item.Price.Low 10` and `item.Price.High 20` are independent scalar claims.
+Each keeps its own source, time, qualifiers and retractions. Neither creates
+a whole range, nor does a whole range create separate claims. Withdrawing
+`Price.Low` leaves `Price.High` alone; withdrawing `Price` covers both
+subpaths under the usual retraction rules. After reconciliation, a whole
+range and a separate bound on the same subject, path and context cannot
+coexist (`range.mixed`).
+
 ## Retraction
 
 `- statement` withdraws earlier claims. A retraction is itself an observation with

@@ -11,6 +11,14 @@ code: DEC0026
 
 **Status**: accepted. **Date**: 2026-11-26.
 
+**Migration (2026-12-16)**: `onto-storage` supersedes the embedded runtimes.
+Maintain the existing entry points and conformance cases until parity and
+caller migration. Direct new storage features to `onto-storage` to avoid
+two implementations evolving independently. Retain spec-08 because the
+successor's journal inherits it and sessions depend on its interfaces.
+See `../onto-storage/docs/specs/001-design.md` (Implementation and extraction)
+and `../onto-storage/docs/specs/002-journal.md`.
+
 **Context**: onto describes, exchanges and maps observations, but keeping them
 in an online system is left to hosts (spec-07 defers re-running against a host
 store). The consumer application, built on the integration project, must store the facts

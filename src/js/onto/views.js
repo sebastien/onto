@@ -453,7 +453,7 @@ export class ViewOperator {
 	 * is reported by reason and message; its outcome keeps the failure, and the journal a failed effect's details.
 	 * `planned` is this view's plan when the caller has it, as a session does with its system's reads (spec-09).
 	 */
-	async runReads(view, seed, fields = null, { now = clockNow(), fetch = (step, value) => this.access.fetch(step, value), operations = {}, record, replay, signal, policy = {}, planned } = {}) {
+	async runReads(view, seed, fields = null, { now = clockNow(), fetch = (step, value) => this.access.fetch(step, value), operations = {}, record, replay, signal, policy = {}, planned, cache, pageOutput, requests } = {}) {
 		const result = planned ?? await this.plan(view, seed, fields);
 		const param = this.views[view].input, steps = result.steps.map(item => item.step);
 		if (Object.hasOwn(result, "query")) seed = { [param.name]: result.query };
@@ -476,18 +476,26 @@ export class ViewOperator {
 			for (let wave = 0; wave <= Math.max(-1, ...waves.values()); wave++) {
 				const names = steps.filter(name => waves.get(name) === wave), items = [], effects = new Map();
 				for (const name of names) {
-					values.set(name, operator.readValues(name, providers.get(name), param, seed, outputs));
-					for (const value of values.get(name)) {
-						const item = operator.readEffect(name, value);
-						items.push([name, value, item]);
+					const inputs = operator.readValues(name, providers.get(name), param, seed, outputs);
+					values.set(name, inputs.flatMap(value => (requests?.get(name) ?? [null]).map(page => [value, page])));
+					for (const [value, page] of values.get(name)) {
+						const id = valueKey([name, value, page]), held = cache?.previous.get(id);
+						if (held) {
+							items.push([name, value, id, { held }]);
+							continue;
+						}
+						const item = operator.readEffect(name, value, page);
+						items.push([name, value, id, item]);
 						if (item.key !== undefined && !sent.has(item.key) && !effects.has(item.key)) effects.set(item.key, item.effect);
 					}
 				}
 				const results = effects.size ? yield* send(env, [...effects.values()]) : [];
 				[...effects.keys()].forEach((key, index) => sent.set(key, results[index]));
 				for (const name of names) outputs.set(name, []);
-				for (const [name, value, item] of items) {
-					const output = yield* operator.readProcess(env, name, value, item, sent.get(item.key));
+				for (const [name, value, id, item] of items) {
+					let output = item.held ?? (yield* operator.readProcess(env, name, value, item, sent.get(item.key)));
+					cache?.system.set(id, output);
+					if (pageOutput) output = pageOutput(name, output, outputs.get(name).length);
 					const limit = operator.views[view].max ?? 100;
 					if (output.related?.length > limit) {
 						output.gaps.push({ step: name, reason: "KeyLimit", limit });
@@ -508,10 +516,11 @@ export class ViewOperator {
 				outcome(name, { handles: new Set(), status: emptyInputs.has(read.input.key) ? "empty" : "unavailable", emptyTypes: [] });
 				if (!emptyInputs.has(read.input.key)) result.gaps.push({ step: name, reason: "MissingInput", input: read.input.name });
 			}
-			values.get(name).forEach((value, index) => {
+			values.get(name).forEach(([value, page], index) => {
 				const output = outputs.get(name)[index], ok = output.status === "ok";
 				if (read.list) this.listRows(view, result, output);
-				const receipt = { step: name, input: { [read.input.name]: value }, ...this.describeRead(name, value), status: output.status };
+				const description = page ? requestFor(read, value, page) : this.describeRead(name, value);
+				const receipt = { step: name, input: { [read.input.name]: value }, ...description, status: output.status };
 				calls.push(receipt);
 				result.gaps.push(...output.gaps);
 				if (ok) {
@@ -701,14 +710,14 @@ export class ViewOperator {
 	}
 
 	/** The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once. */
-	readEffect(name, value) {
+	readEffect(name, value, page) {
 		const read = this.reads[name];
 		if (read.list && value.empty) return { empty: true };
 		let effect;
 		try {
 			// NOTE: The host runs the index query and the list read, and answers only the list read (spec-09 "Key queries").
 			if (read.list && value.keys) effect = ["KeyQuery", { read: name, request: listRequestFor(read, value.parameters), keys: value.keys }];
-			else effect = read.request ? ["RequestSend", read.list ? listRequestFor(read, value.parameters) : requestFor(read, value)] : ["DocumentFetch", name, value];
+			else effect = read.request ? ["RequestSend", read.list ? listRequestFor(read, value.parameters) : requestFor(read, value, page)] : ["DocumentFetch", name, value];
 		}
 		catch (error) {
 			if (error instanceof Failure) return { failure: error };

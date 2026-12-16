@@ -99,6 +99,24 @@ def testRangesInACollection():
 	assert value("  Bands [1..5, 6..10]\n")["set"] == ["1..5", "6..10"]
 
 
+def testIndependentBounds():
+	log = observe("  Weight.Low 1.50\n  Weight.High 3\n  Price.Low 100 {cur=NZD}\n  Size.High Large\n- i.Weight.Low\n")
+	state = reconcileObservations(load(), log)
+	assert {c["p"]: c["v"] for c in state.claims if "p" in c} == {"Weight.High": "3", "Price.Low": "100", "Size.High": "Large"}
+	assert observeCodes("  Cost.High 10 {cur=NZD}\n") == ["qualifier"]
+	assert observeCodes("  Price.Low 10 {cur=GBP}\n") == ["qualifier"]
+	assert observeCodes("  Size.Low Huge\n") == ["value"]
+	assert observeCodes("  Bands.Low 1\n") == ["reference"]
+
+
+def testOnlySurvivingClaimsMustAgreeOnRangeShape():
+	log = observe("  Weight 1..2 {src=a}\n  Weight.High 3 {src=b}\n")
+	with pytest.raises(FormatError, match="range.mixed"):
+		reconcileObservations(load(), log)
+	log = observe("  Weight 1..2\n- i.Weight\ni.Weight.High 3\n")
+	assert [c["p"] for c in reconcileObservations(load(), log).claims if "p" in c] == ["Weight.High"]
+
+
 def testEquivalentNumericRangesDoNotConflictOrCountAsDistinctMembers():
 	log = observe("  Weight 1000..2000 {src=a}\n  Weight 1e3..2e3 {src=b}\n")
 	state = reconcileObservations(load(), log)

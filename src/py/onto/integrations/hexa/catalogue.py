@@ -44,6 +44,18 @@ class ViewRead:
 	selects: dict[str, str | dict] | None = None
 	via: str | None = None
 	checks: dict | None = None
+	parameters: dict[str, ListPage] = field(default_factory=dict)
+
+	def __post_init__(self):
+		if not self.parameters:
+			return
+		if not isinstance(self.request, dict) or self.input.name in self.parameters or len(self.parameters) != 2 or not all(
+			isinstance(p, ListPage) for p in self.parameters.values()) or {p.part for p in self.parameters.values()} != {"number", "size"}:
+			raise ValueError("a paged record request needs distinct number and size parameters")
+		parts = [self.request.get(k) for k in ("query", "body", "headers")]
+		names = {name for text in templateStrings(parts) for name in RE_PLACEHOLDER.findall(text)}
+		if names - {self.input.name} != self.parameters.keys():
+			raise ValueError("page parameters must match request placeholders")
 
 	@property
 	def key(self) -> str:
@@ -223,6 +235,9 @@ class Operation:
 	response: list[Binding] = field(default_factory=list)
 	key: str | None = None
 	conflict: int | None = None
+	preserveWire: bool = False
+	nullableParents: tuple[str, ...] = ()
+	version: tuple[str, str] | None = None
 
 
 @dataclass(slots=True)
@@ -234,6 +249,7 @@ class CompiledOperation:
 	response: list[BindingProgram]
 	slots: set[str]
 	unread: set[str]
+	wire: dict | None = None
 
 
 # -----------------------------------------------------------------------------
@@ -377,6 +393,40 @@ def originalPaths(binding: Binding) -> dict:
 	return paths
 
 
+def replacementWire(op: Operation, reads: dict, body: list) -> dict | None:
+	"""Join direct leaves of a single JSON replacement to their original read paths."""
+	if not op.preserveWire and not op.nullableParents and op.version is None:
+		return None
+	if not op.preserveWire or op.effect != "update" or len(body) != 1 or len(body[0].scopes) != 1:
+		raise ValueError("operation.wire: expected one replacement binding")
+	scopes = [s for b in reads[op.read].bindings for s in b.scopes if s.type == op.subject]
+	writer = body[0].scopes[0]
+	if len(scopes) != 1 or scopes[0].path.get("path") != [{"root": True}] or writer.steps != [{"root": True}]:
+		raise ValueError("operation.wire: expected a root record")
+	expressions = {line.target: line.expr or {} for line in scopes[0].lines}
+	leaves = []
+	for leaf in writer.leaves:
+		expr = expressions.get(leaf.key, {})
+		reference = leaf.kind == "key" and expr.get("call") == "ref"
+		path = (expr["args"][1] if reference else expr).get("path")
+		if not path or not (reference or leaf.kind == "value") or not all(isinstance(s, str) for s in [*path, *leaf.steps]):
+			raise ValueError(f"operation.wire: expected direct fields for {leaf.key}")
+		parent = leaf.key in op.nullableParents
+		if parent and (len(path) < 2 or len(leaf.steps) < 2 or any(other is not leaf and
+			other.steps[:len(leaf.steps)-1] == leaf.steps[:-1] for other in writer.leaves)):
+			raise ValueError(f"operation.wire: expected an exclusive parent for {leaf.key}")
+		leaves.append([leaf.key, path, leaf.steps, parent, reference])
+	if set(op.nullableParents) - {leaf.key for leaf in writer.leaves}:
+		raise ValueError("operation.wire: unknown nullable parent")
+	result = {"leaves": leaves, "numbers": [leaf.key for leaf in writer.leaves if leaf.numeric]}
+	if op.version is not None:
+		source, target = op.version
+		if not all(part.isidentifier() for part in [*source.split("."), target]) or any(l.steps[0] == target for l in writer.leaves):
+			raise ValueError("operation.wire: invalid or overlapping version field")
+		result["version"] = [source.split("."), target]
+	return result
+
+
 def supplied(bindings: list[Binding], subject: str) -> set[tuple[str, str]]:
 	"""Source slots supplied by bindings that select the record."""
 	return {(scope.type, line.target) for binding in bindings if any(scope.type == subject for scope in binding.scopes)
@@ -484,7 +534,7 @@ class OperationCatalogue:
 				if kind != subject:
 					raise ValueError(f"operation.unread: {kind}.{slot}")
 				unread.add(slot)
-		return CompiledOperation(op, body, response, slots - {key}, unread)
+		return CompiledOperation(op, body, response, slots - {key}, unread, replacementWire(op, reads, body))
 
 	def choose(self, subject: str, effect: str, slots: list[str], operation: str | None = None) -> list[str]:
 		"""Minimum cover of an assignment, breaking ties by catalogue order."""

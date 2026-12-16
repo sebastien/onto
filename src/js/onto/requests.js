@@ -122,11 +122,12 @@ export function requestTemplate(read) {
 }
 
 /** A read's `RequestSend` request for `value`; hexa's `p` encodes each path substitution as a segment. */
-export function requestFor(read, value) {
+export function requestFor(read, value, page) {
 	const literals = read.request.path.split(`{${read.input.name}}`);
 	const path = p(Object.assign([...literals], { raw: [...literals] }), ...literals.slice(1).map(() => value));
 	return Object.fromEntries(Object.entries(requestTemplate(read)).map(([key, item]) =>
-		[key, key === "path" ? path : ["method", "api"].includes(key) ? item : templateFill(item, read.input.name, value)]));
+		[key, key === "path" ? path : ["method", "api"].includes(key) ? item :
+			page ? templateFillMany(item, { [read.input.name]: value, ...page }, "null", {}) : templateFill(item, read.input.name, value)]));
 }
 
 /** A write template substitutes each value once. Inserted strings are never parsed as placeholders. */

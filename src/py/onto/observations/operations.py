@@ -382,7 +382,14 @@ def reconcileObservations(ontology: Ontology, observations: Observations, mode: 
 		return replace(observations, claims=[claim for group in slots.values() for claim in group], instances=registry)
 
 	def stateErrors(state: Observations) -> list[Diagnostic]:
-		return checkExclusive(ontology, state) + checkFacetConditions(ontology, state)
+		errors = checkExclusive(ontology, state) + checkFacetConditions(ontology, state)
+		paths = {claimSlot(c) for c in state.claims if "p" in c}
+		for subject, path, ctx in sorted(paths):
+			if (subject, path + ".Low", ctx) in paths or (subject, path + ".High", ctx) in paths:
+				attr = model.lookup(state.instances[subject]["type"], path)
+				if attr and model.resolveType(attr.type, attr.ann).kind == "range":
+					errors.append(Diagnostic("error", "range.mixed", f"'{subject}.{path}' has both a whole range and separate bounds"))
+		return errors
 
 	live = [claim for group in active.values() for claim in group]
 	identityDiagnostics = Diagnostics()

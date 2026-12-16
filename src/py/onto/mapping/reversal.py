@@ -173,9 +173,9 @@ class Reverser:
 				return MappingLine(verb=steps[0], expr=value)
 			raise Lossy(f"path '{'.'.join(steps)}' is not an attribute of '{owner}'")
 		index = 2 if facet and len(steps) > 1 else 1
-		while index < len(steps) and self.model.structOf(attr.type):
+		while index < len(steps) and (child := self.model.lookup(owner, ".".join(steps[:index + 1]))):
 			index += 1
-			attr = self.model.lookup(owner, ".".join(steps[:index]))
+			attr = child
 		if index == len(steps):
 			return MappingLine(target=".".join(steps), expr=value)
 		resolved = self.model.resolveType(attr.type, attr.ann)

@@ -16,6 +16,9 @@ SOURCE = loadOntology([Source("s.onto", """@ontology S
 Row
   Main Text
   Short Text
+  Minimum Duration
+  Maximum Duration
+  Period Range<Duration>
   Expected Boolean
   Amount Amount {cur=?}
   App App
@@ -63,6 +66,21 @@ def mapped(fields, text=MAPPING):
 	result = asyncio.run(run({"ClockRead": lambda context: "2026-11-17"}, program.stages.MappingRead, observationsToJson(reconcileObservations(SOURCE, obs))))
 	log, report = ops.result(program, result)
 	return observationsToJson(log), report
+
+
+def testMapColumnsToIndependentRangeBounds():
+	text = MAPPING.replace('Horizon <- "P1Y..P5Y"', "Horizon.Low <- Minimum\n  Horizon.High <- Maximum")
+	log, report = mapped("  Minimum P1Y\n  Maximum P5Y\n  Expected true\n", text)
+	assert not report.gaps
+	assert {c["p"]: c["v"] for c in log["claims"] if c.get("p", "").startswith("Horizon")} == {
+		"Horizon.Low": "P1Y", "Horizon.High": "P5Y"}
+
+
+def testMapASingleObservedBound():
+	text = MAPPING.replace('Horizon <- "P1Y..P5Y"', "Horizon.High <- Period.High")
+	log, report = mapped("  Period.High P3Y\n  Expected true\n", text)
+	assert not report.gaps
+	assert any(c.get("p") == "Horizon.High" and c["v"] == "P3Y" for c in log["claims"])
 
 
 def test_repeated_targets_have_distinct_stable_identities_and_links():

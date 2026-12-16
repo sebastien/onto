@@ -205,16 +205,32 @@ Hosts declare operations beside reads (spec-06), each with:
 | `response` | For creates, the bindings that read the created record's key from the answer |
 | `key` | For creates, the subject's source attribute that the system accepts from the client, making a repeated create return the first record |
 | `conflict` | The answer status meaning the record changed since it was read |
+| `preserveWire` | For a single root JSON replacement, preserve explicit nulls, empty objects and raw scalar spellings |
+| `nullableParents` | Source slots whose exclusive enclosing object is itself null on clear |
+| `version` | Optional pair of dotted read path and top-level request field for a transport-only revision |
 
 - **A body binding** is an ordinary binding of the source ontology (spec-04),
   describing the request body, and written as spec-06
   [Writing](spec-06-hexa.md#writing) describes. A version the system checks is
-  one of its lines (`Version <- expectedVersion`).
+  one of its lines (`Version <- expectedVersion`) when it is a source attribute.
 - **Data, not code.** A host may keep its reads and operations as data, such
   as JSON its tooling generates, and load them. The bundle is their compiled,
   language-neutral form, and compiling it checks them.
 - **Tooling.** API descriptions that classify request fields, as written
   state, keys or arguments, give the drafts of body bindings and operations.
+
+With `preserveWire`, compilation joins each body leaf to a direct read path
+by source slot, including simple references. This is limited to a single
+root record on each side. The writer keeps an omitted optional leaf omitted,
+restores an empty parent when read as `{}`, and preserves an unchanged
+numeric reference key as a number. It validates and confirms a numeric
+assignment by canonical value but sends its supplied decimal spelling,
+without rounding through binary floating point. It rejects an unexpected
+change of spelling. Only bound fields are restored, never a
+whole original object. A nullable parent cannot have another written child.
+An optional transport revision must be a positive safe integer when present;
+its destination cannot overlap a body field. These rules run on each fresh
+read, including a retry, and are encoded in the operation's `wire` plan.
 
 ### Compiling a host catalogue
 
@@ -247,7 +263,14 @@ without writes can still export as the read-only `onto.view-bundle/2`.
 
 ### Checks
 
-`onto check` checks a host's operations against its source ontology and reads:
+`onto check --host FILE` checks a JSON object with `ontology` (one source
+ontology path or an array of parts), `reads` and `operations` (objects keyed
+by declaration name). Paths resolve beside the JSON file. Each read uses
+`ViewRead` fields, with `input` and optional `provides` given as objects
+(`name`, `path`, `attr`). Each operation uses `Operation` fields. `bindings`,
+`body` and `response` are arrays of binding paths. Duplicate keys are errors.
+The CLI compiles the catalogue; checks that require a particular change,
+including coverage of unread slots, run when choosing operations.
 
 - **Full records.** An update's body writes the subject's slots that the
   change sets, plus slots its read supplies. A body slot that neither the
@@ -318,6 +341,12 @@ the inert `request` after freshness checks. A conflict gives `current`
 values. A confirmed create gives the returned `key`. Invalid inputs fail
 before transport. Host authorization applies to every read and write.
 Direct changes do not establish target writability.
+
+**DEC0047 runtime scope.** `Session.changeSource` accepts the same change
+and dry-run option as its view operator. Applied, unconfirmed and uncertain
+writes refresh affected reads as source notices, preserving held page depths.
+Dry runs do not invalidate reads. General target reversal, target planning
+and derived target writability below belong to the next milestone.
 
 ## Changing system-held slots
 
@@ -440,6 +469,22 @@ In JavaScript, `new SourceOperator(bundle, {operations, access, implementations}
 and `ViewOperator` expose `await operator.changeSource(change, {dryRun})`.
 Both follow the direct change protocol above. A view without declared
 writes rejects changes before making requests.
+
+For one update with an HTTP preparatory read, JavaScript's
+`operator.planUpdate(change, {status, data})` takes the fresh response
+obtained by the host as the principal. It returns the single operation
+entry of a dry run, with the same response checks and binding. It neither
+requests nor retains the response, and cannot send a mutation. A missing
+response, multiple operations or a non-HTTP read is an error.
+
+For hosted execution, a JavaScript view may supply `rootUpdates`, a map
+from exact target members (including element keys) to reviewed host edit
+names. For one scalar claim on the opened root, `Session.change` checks the
+system holder and seen value, then delegates to
+`access.systemUpdate(name, rootKey, was, value)`. The host owns the fresh
+read, authorization, execution and confirmation. An applied result refreshes
+the session. This limited path does not infer that other elements of the
+same collection are writable or enable multi-statement system updates.
 
 - **Bundle.** The `onto.view-bundle/3` session bundle (spec-09) gains:
   - the reverse of each `@system` mapping, as a mapping program;

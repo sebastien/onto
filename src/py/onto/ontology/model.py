@@ -595,9 +595,19 @@ class Model:
 			attr = next((item for item in decl.fields or [] if item.name == segments[0]), None)
 		for name in rest:
 			struct = self.structOf(attr.type) if attr else None
-			if not struct:
+			if struct:
+				attr = next((item for item in struct.fields or [] if item.name == name), None)
+			elif attr and name in ("Low", "High") and (attr.card or self.defaultCard) not in MULTI:
+				element = self.resolveType(attr.type, attr.ann).element
+				if not element:
+					return None
+				# Bounds are independent scalar slots with the qualifiers of the range use.
+				ann = [(k, "?:" + element.qualifierVocabularies[k] if v == "?" and k in element.qualifierVocabularies else v)
+					for k, v in element.qualifiers.items()]
+				attr = Attr(name, card="?", type=TypeExpr(builtin=element.builtin, path=element.path),
+					derived=attr.derived, ann=ann, loc=attr.loc)
+			else:
 				return None
-			attr = next((item for item in struct.fields or [] if item.name == name), None)
 		return attr
 
 	def elementKey(self, attr: Attr | None) -> Attr | None:

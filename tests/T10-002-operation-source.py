@@ -58,6 +58,46 @@ def testDryRunPreservesRawOriginals(catalogue):
 		"body": {"id": "c-21", "expectedVersion": 7, "familyName": "  Smith ", "givenNames": "Jo", "birthDate": NEW["birthDate"]}}
 
 
+def testReplacementPreservesWirePresence(catalogue):
+	from dataclasses import replace
+
+	def binding(key):
+		return loadBinding(catalogue.binder.ontology, Source("wire.bind",
+			f"@binding Crm format=json null=absent\nContact <- $ {{id={key}}}\n  Id <- {key}\n"
+			"  GivenNames <- details.names\n  FamilyName <- family.name\n  BirthDate <- birthDate\n"))
+
+	read = replace(catalogue.reads["contact"], bindings=[binding("id")])
+	op = replace(catalogue.programs["edit"].declaration, body=[binding("contactId")],
+		preserveWire=True, nullableParents=("FamilyName",), version=("meta.version", "expectedVersion"))
+	host = OperationCatalogue(catalogue.binder, {"contact": read}, {"edit": op})
+	doc = {"id": "c-21", "birthDate": OLD["birthDate"], "details": {}, "family": None, "meta": {"version": 8}}
+	entry, _ = replay(host, [doc], dry=True)
+	assert entry["request"]["body"] == {"contactId": "c-21", "birthDate": NEW["birthDate"], "details": {},
+		"family": None, "expectedVersion": 8}
+	entry, _ = replay(host, [doc | {"details": {"names": None}, "meta": {}}], dry=True)
+	assert entry["request"]["body"]["details"] == {"names": None}
+	assert "expectedVersion" not in entry["request"]["body"]
+	clear = CHANGE | {"changes": [{"p": "FamilyName", "was": "Smith", "v": None}]}
+	entry, _ = replay(host, [doc | {"family": {"name": "Smith"}}], clear, True)
+	assert entry["request"]["body"]["family"] is None
+	with pytest.raises(ValueError, match="operation.wire"):
+		OperationCatalogue(catalogue.binder, {"contact": read}, {"edit": replace(op, version=("meta.version", "details"))})
+
+
+def testReplacementDecimalSpelling():
+	ontology = loadOntology([Source("crm.onto", "@ontology Crm\nContact\n  Id Text {key}\n  Credit Amount\n")])
+	binding = loadBinding(ontology, Source("credit.bind",
+		"@binding Crm format=json\nContact <- $ {id=id}\n  Id <- id\n  Credit <- credit\n"))
+	read = ViewRead(ViewInput("id", TYPE, "Id"), [binding], request={"path": "/contacts/{id}"})
+	op = Operation("update", TYPE, [binding], {"method": "PUT", "path": "/contacts/{Id}", "body": "{body}"},
+		read="contact", preserveWire=True)
+	host = OperationCatalogue(HexaBindingOperator(ontology), {"contact": read}, {"edit": op})
+	change = CHANGE | {"changes": [{"p": "Credit", "was": "100", "v": "000101.2500"}]}
+	entry, requests = replay(host, [{"id": "c-21", "credit": "100.00"}, 200, {"id": "c-21", "credit": "101.25"}], change)
+	assert entry["status"] == "applied"
+	assert requests[1]["body"]["credit"] == "000101.2500"
+
+
 @pytest.mark.parametrize("answers,status", [
 	([NEW], "conflict"), ([OLD, 200, NEW], "applied"), ([OLD, 200, OLD], "unconfirmed"),
 	([OLD, 403], "rejected"), ([OLD, 500, OLD], "uncertain"), ([OLD, 500, NEW], "applied"),

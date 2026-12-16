@@ -30,7 +30,7 @@ export function unkeyed(path) {
 export class Model {
 	/**
 	 * `index` is the `modelJson` of a bundle: `{namespace, defaultCard, types, relations, facets, structs}`.
-	 * Attributes are `{multi, numeric?, numericRange?, qualifiers?, struct?, ref?}`.
+	 * Attributes are `{multi, numeric?, range?, numericRange?, qualifiers?, struct?, ref?}`.
 	 */
 	constructor(index) {
 		this.namespace = index.namespace;
@@ -130,6 +130,10 @@ export class Model {
 			if (!attr && role) attr = { multi: false, ref: role.type };
 		}
 		for (const name of rest) {
+			if ((attr?.range || attr?.numericRange) && !attr.multi && (name === "Low" || name === "High")) {
+				attr = { ...attr, range: false, numeric: Boolean(attr.numericRange), numericRange: false, card: "?", type: attr.type?.element };
+				continue;
+			}
 			const struct = attr?.struct ? this.structs[attr.struct] : undefined;
 			if (!struct) return undefined;
 			attr = struct.fields[name];

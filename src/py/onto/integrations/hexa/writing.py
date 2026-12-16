@@ -129,6 +129,39 @@ def setField(target: dict, steps: list[str], value: AnyValue) -> None:
 	target[steps[-1]] = value
 
 
+def restoreWire(wire: dict, original: dict, body: dict, changes: dict, spellings: dict) -> None:
+	"""Restore structural presence without copying an unbound sibling from the read."""
+	for key, source, target, nullable, reference in wire["leaves"]:
+		found, value = at(original, source)
+		if key in changes:
+			found, value = True, changes[key]
+		elif nullable and at(original, source[:-1]) == (True, None):
+			found, value = True, None
+		if found and value is None:
+			setField(body, target[:-1] if nullable else target, None)
+		elif not found:
+			if at(body, target)[0]:
+				raise ValueError(f"operation.wire: unexpected {key}")
+			if len(target) > 1 and at(original, source[:-1]) == (True, {}) and not at(body, target[:-1])[0]:
+				setField(body, target[:-1], {})
+		elif reference and key in changes:
+			# A changed reference was already encoded by HandleKey.
+			continue
+		elif reference and type(value) is int and at(body, target) == (True, str(value)):
+			setField(body, target, value)
+		elif at(body, target) != (True, value):
+			raise ValueError(f"operation.wire: changed spelling of {key}")
+		elif key in changes and key in spellings:
+			setField(body, target, spellings[key])
+	if "version" in wire:
+		source, target = wire["version"]
+		found, version = at(original, source)
+		if found:
+			if type(version) is not int or not 0 < version <= 2**53 - 1:
+				raise ValueError("operation.wire: invalid version")
+			body[target] = version
+
+
 def comparable(value: AnyValue) -> str:
 	"""A canonical value for comparison, without the reading program's reference types."""
 	return json.dumps(V.documentValue(value) if not isinstance(value, dict) or "ref" not in value else {"ref": value["ref"]}, sort_keys=True)

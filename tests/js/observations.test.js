@@ -29,4 +29,14 @@ test("only overlapping, differing values from distinct sources conflict in a sin
 	expect(state.claims.filter(claim => claim.conflict).map(claim => claim.n)).toEqual([2, 7]);
 });
 
+test("range bounds reconcile independently and cannot coexist with a whole range", () => {
+	const model = new Model({ namespace: "A", relations: {}, facets: {},
+		types: { "A/Item": { kind: "entity", attrs: { Price: { multi: false, numericRange: true } } } } });
+	const log = { obs: { ontology: "A" }, instances: { i: { type: "A/Item" } }, sources: {}, retractions: [],
+		claims: [{ n: 1, s: "i", p: "Price.Low", v: "1e2", src: "a" }, { n: 2, s: "i", p: "Price.Low", v: "100", src: "b" }] };
+	expect(reconcileObservations(model, log).claims.some(c => c.conflict)).toBe(false);
+	log.claims.push({ n: 3, s: "i", p: "Price", v: "100..200", src: "b" });
+	expect(() => reconcileObservations(model, log)).toThrow("range.mixed");
+});
+
 // EOF

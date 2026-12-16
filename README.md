@@ -31,8 +31,9 @@ Onto offers the following formats, each with a text and a JSON form:
   ([spec-04](docs/specs/spec-04-mapping.md))
 - `.ref` for identity referentials ([spec-05](docs/specs/spec-05-identities.md))
 
-Observation stores (`.store`, [spec-08](docs/specs/spec-08-store.md)) and their
-CLI commands are specified but not yet implemented.
+For new storage integrations, use `onto-storage`. The embedded Python and
+JavaScript stores are deprecated. [Spec-08](docs/specs/spec-08-store.md)
+documents the `.store` format and the compatibility contract.
 
 ## Get started
 

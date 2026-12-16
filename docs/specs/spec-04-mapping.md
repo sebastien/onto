@@ -314,6 +314,7 @@ meta     := "$valid" | "$at" | "$src" | "$format"
 | `a[*]` | Each element of a list (bindings only) |
 | `a[0]` | One element of a list, from 0 (bindings only) |
 | `Attr[Key]` | The element `Key` of a [keyed structure](spec-01-ontology.md#keyed-structures) (mappings): `Phones[Mobile].Number`. Binding and mapping targets name elements the same way |
+| `Attr.Low`, `Attr.High` | Independent scalar bounds of a single-valued range. Map separate columns with `Price.Low <- Minimum` and `Price.High <- Maximum`. Reading a bound requires a claim on that bound. |
 | `$` | The document root (bindings); alone, the scope instance itself, as a reference (mappings) |
 | `^` | The record enclosing the current one: in `a[*].b[*]`, the element of `a`. `^.^` goes one further |
 | `Ref.Attr` | Through a reference: the attribute of the referenced instance (mappings) |

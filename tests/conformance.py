@@ -108,7 +108,7 @@ class RecordingAccess:
 		self.calls: dict[str, dict] = {}
 		if callable(getattr(access, "fetch", None)):
 			self.fetch = access.fetch
-		for name in ("rootHandle", "rootValue", "describe", "discover", "check"):
+		for name in ("rootHandle", "rootValue", "describe", "discover", "check", "noticeRecords"):
 			if callable(getattr(access, name, None)):
 				self.calls[name] = {}
 				setattr(self, name, getattr(self, "recorded" + name[0].upper() + name[1:]))
@@ -163,6 +163,9 @@ class RecordingAccess:
 
 	def recordedRootValue(self, item, handle):
 		return self.record("rootValue", [item.key, handle], lambda: self.access.rootValue(item, handle))
+
+	def recordedNoticeRecords(self, notice):
+		return self.record("noticeRecords", [notice], lambda: self.access.noticeRecords(notice))
 
 	def recordedDescribe(self, step, value):
 		return self.record("describe", [step, value], lambda: self.access.describe(step, value))
@@ -530,7 +533,45 @@ def install() -> None:
 		step = {"op": "change", "changes": plain(changes), "journals": []}
 		return await recordStep(self, step, lambda: originalChange(self, changes))
 
-	Session.__init__, Session.open, Session.change = sessionInit, sessionOpen, sessionChange
+	originalMore = Session.more
+
+	async def sessionMore(self, population, cursor):
+		if self.conformance is None or self.conformance["step"] is not None:
+			return await originalMore(self, population, cursor)
+		step = {"op": "more", "population": population, "cursor": plain(cursor), "journals": []}
+		return await recordStep(self, step, lambda: originalMore(self, population, cursor))
+
+	Session.__init__, Session.open, Session.change, Session.more = sessionInit, sessionOpen, sessionChange, sessionMore
+	originalNotice = Session.notice
+
+	async def sessionNotice(self, notice):
+		if self.conformance is None or self.conformance["step"] is not None:
+			return await originalNotice(self, notice)
+		step = {"op": "notice", "notice": plain(notice), "journals": []}
+		return await recordStep(self, step, lambda: originalNotice(self, notice))
+
+	Session.notice = sessionNotice
+	originalDirect = Session.changeSource
+
+	async def sessionDirect(self, change, *, dryRun=False):
+		if self.conformance is None:
+			return await originalDirect(self, change, dryRun=dryRun)
+		step = {"op": "changeSource", "change": plain(change), "dryRun": dryRun, "journals": [], "requests": []}
+		effects = self.operator.operations
+		original = effects["RequestSend"]
+		async def send(request, context):
+			answer = original(request, context)
+			answer = await answer if isawaitable(answer) else answer
+			if not step["journals"]:
+				step["requests"].append(plain({"request": request, "answer": answer}))
+			return answer
+		try:
+			effects["RequestSend"] = send
+			return await recordStep(self, step, lambda: originalDirect(self, change, dryRun=dryRun))
+		finally:
+			effects["RequestSend"] = original
+
+	Session.changeSource = sessionDirect
 
 
 def write() -> None:

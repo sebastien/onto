@@ -1,5 +1,9 @@
 # Sessions
 
+Sessions depend on the store protocol in [spec-08](spec-08-store.md).
+Use `onto-storage` for new integrations. The embedded stores remain
+available for compatibility during migration.
+
 A **session** combines what several systems know into one state, and sends
 each change to the system that holds it. It is the client side of an
 application built on onto, over an [observation store](spec-08-store.md) and
@@ -626,7 +630,10 @@ A population with `page=N` is read a page at a time, from each supplier:
 
 - **System suppliers.** A system read may declare page parameters, as list
   reads do. One without them is read whole, and the session keeps one page of
-  its instances, in the read's order.
+  its instances, in the read's order. `more` reuses the whole response for a
+  locally paged read. For a read with [page parameters](spec-06-hexa.md),
+  it requests only the next page. The report's calls give the actual page
+  parameter values.
 - **Store suppliers.** The store pages its population selections, the most
   recently added first (spec-08 [state reads](spec-08-store.md#state), as
   amended).
@@ -637,7 +644,12 @@ A population with `page=N` is read a page at a time, from each supplier:
   only for the instances of the pages read.
 - **More.** An answer gives a cursor per paged population and supplier.
   `more(population, cursor)` reads the next page and adds its instances to the
-  state.
+  state. Pass a value from `report.pages[population]` unchanged. For a store
+  selection the cursor identifies the step and partition and keeps the first
+  page's generation and snapshot head (`asOf`) with its `after` position.
+  Only that selection is requested. The next report omits exhausted cursors.
+  A purged generation gives a `Store.purged` gap, never a page from its
+  replacement.
 - **Refreshing.** When a notice concerns a paged population, the session
   rereads the pages it holds.
 
@@ -656,7 +668,9 @@ A population with `page=N` is read a page at a time, from each supplier:
 
 ### Notices
 
-A notice says what changed, never how:
+`session.notice({records, partitions})` returns the refreshed report. Either
+array may be omitted. Records have `type` and `key`; partitions are partition
+IDs. A notice says what changed, never how:
 
 - **System notices** name source records, as a source type and a key. Hosts
   translate their systems' own notices into them, such as the tables and
@@ -716,7 +730,8 @@ The session routes each statement by its slot's holder:
 
 ## History
 
-> Proposed (DEC0036); not part of the accepted session contract yet.
+> Accepted design (DEC0036). Runtime activation waits for the first AdviceOS
+> read milestone and newest-first log reads with `was` in `onto-storage`.
 
 Pages show who changed what they show, and when: "updated 21 Jul by Mere
 Tipoki" on a record, and the record's changes, each with its values before and
@@ -800,7 +815,7 @@ A page's retrieval makes no history reads; histories are read on request.
 - **JavaScript.** The runtime gains `Session`: store reads, list views,
   notices and changes. It generalises the sessions hosts build over
   `ViewOperator` today.
-- **Proposed history extension.** The bundle also carries history reads, the
+- **Gated history extension.** The bundle also carries history reads, the
   `Session` gains `history`, and `StoreRead` can read newest-first logs.
 - **Host operations.** `RequestSend` (spec-06), `StoreRead` and `StoreAppend`
   (spec-08 requests), and `KeyQuery`. In a browser, `KeyQuery`, and usually
@@ -809,12 +824,13 @@ A page's retrieval makes no history reads; histories are read on request.
   - The store's are the host's functions `storeRead(body)` (a batch read) and
     `storeAppend(partition, body)`, such as a store client's `stateMany` and
     `append`. A refusal is a store error; any other failure is an append
-    without an answer. Journaling them as hexa effects is deferred.
+    without an answer. These remain host hooks during the `onto-storage`
+    migration; the host owns their recording and replay.
 - **Host adapter.** `rootHandle` may answer `null` when a root's handle is
   known only after reading. For reference filters, `rootValue(input, handle)`
   reverses a handle to that source key, or answers `null` for another source
-  type or origin. A new `noticeRecords(notice)` translates the host's
-  notices into source records.
+  type or origin. When a notice contains neither `records` nor `partitions`,
+  the optional `noticeRecords(notice)` translates it into source records.
 - **Python.** Python is the reference for planning, holders and the
   compilation of key queries. The JavaScript runtime runs plans and sessions,
   and conformance tests check it against Python, as spec-06 describes.
@@ -874,7 +890,7 @@ Sessions rely on these parts of other specs:
   - A moved slot makes the batch `conflict` with current values.
   - A read-only slot is `readonly`.
   - A retried uncertain append applies once.
-- **History (proposed).**
+- **History (after activation).**
   - Each change is reported once, by its slot's holder, with its values
     before and after.
   - A system's change gives entries only for the slots that differ after
@@ -897,5 +913,3 @@ Sessions rely on these parts of other specs:
 5. **Offline sessions:** a session keeps pending changes in memory only.
 6. **More history:** histories of list views, and reasons for a change beyond
    its `src` and `ctx`, such as the call that prompted it.
-7. **Notice-driven rereads** in the current runtimes, including invalidation
-   when a record of a related type changes.

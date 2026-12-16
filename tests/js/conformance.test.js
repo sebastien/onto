@@ -55,6 +55,7 @@ function access(calls) {
 	const hooks = {
 		rootHandle: (input, value, target) => answer("rootHandle", [input.key, value, target]),
 		rootValue: (input, handle) => answer("rootValue", [input.key, handle]),
+		noticeRecords: notice => answer("noticeRecords", [notice]),
 		describe: (step, value) => answer("describe", [step, value]),
 		discover: (state, provides, ...page) => answer("discover", [provides?.key ?? null, digest(state), ...page]),
 		check: (step, value, response) => answer("check", [step, value, digest(response)]),
@@ -286,7 +287,16 @@ async function replaySession(item) {
 	for (const [index, step] of item.steps.entries()) {
 		queue = [...step.storeCalls];
 		journals = step.journals.map(get);
-		const output = step.op === "open" ? await session.open(step.view, step.seed, step.fields, { now: step.now }) : await session.change(step.changes);
+		const requests = [];
+		if (step.op === "changeSource") operator.writes.effects.RequestSend = request => {
+			requests.push(request);
+			return structuredClone(step.requests[requests.length - 1].answer);
+		};
+		const output = step.op === "open" ? await session.open(step.view, step.seed, step.fields, { now: step.now })
+			: step.op === "more" ? await session.more(step.population, step.cursor)
+			: step.op === "notice" ? await session.notice(step.notice)
+			: step.op === "changeSource" ? await session.changeSource(step.change, { dryRun: step.dryRun }) : await session.change(step.changes);
+		if (step.op === "changeSource") expect(requests).toEqual(step.requests.map(r => r.request));
 		const where = `step ${index} ${step.op}`;
 		expect(queue.length, `${where}: store calls Python made`).toBe(0);
 		expect(difference(JSON.parse(JSON.stringify(output)), get(step.output)), where).toBeNull();
@@ -317,6 +327,12 @@ else for (const [index, item] of data.cases.entries()) {
 				for (const req of expected) req.body.id = requests[0].body.id;
 			}
 			expect(requests).toEqual(expected);
+			if (item.dryRun && item.change.effect === "update" && item.output?.operations.length === 1 && item.requests.length === 1) {
+				const answer = item.requests[0].answer;
+				expect(await host.planUpdate(item.change, answer)).toEqual(item.output.operations[0]);
+				expect(await host.planUpdate(item.change, { status: 503 })).toMatchObject({ status: "uncertain" });
+				expect(requests).toEqual(expected);
+			}
 		});
 		continue;
 	}

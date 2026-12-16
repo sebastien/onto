@@ -1,5 +1,12 @@
 # Observation store
 
+**Status: compatibility baseline.** The embedded Python and JavaScript
+stores are deprecated and receive maintenance fixes only. New storage work
+belongs in `onto-storage`. Its partition journal inherits this contract and
+documents its extensions in `onto-storage/docs/specs/002-journal.md`.
+The `.store` format, `onto.store-bundle/1` and the interfaces used by
+[sessions](spec-09-sessions.md) remain migration dependencies.
+
 A protocol for keeping [observations](spec-02-observations.md) durably in an
 online system, and serving them to the people and processes allowed to see
 them. It keeps the claims, retractions, metadata and reconciliation of spec-02
@@ -841,6 +848,11 @@ statements of slots a new revision no longer holds.
 
 ## Implementations
 
+The design below describes the original implementation targets. The
+embedded stores implement a subset, covered by the shared conformance
+cases. Keep those cases and entry points until `onto-storage` passes the
+compatibility checks and callers have migrated.
+
 - **JavaScript** (`src/js/onto/store/`):
   - the core (validation, stamping, preconditions, lifecycle and
     reconciliation, reusing the runtime's observations code) and an HTTP
@@ -923,6 +935,8 @@ statements of slots a new revision no longer holds.
   attributed.
 
 ## Deferred
+
+These are historical design gaps, not a backlog for the embedded stores.
 
 1. **Richer indexes.**
    - Negation, ranges and sorting by values.

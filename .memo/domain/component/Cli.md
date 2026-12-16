@@ -17,7 +17,10 @@ loading each file with the files it depends on, one command per task, human or
   `bin/onto` adds a sibling `../hexa/src/py` when present.
 - *Commands*: `check`, `fmt`, `json`, `text`, `snap`, `diff`, `ls`, `meta`,
   `state`, `log`, `coverage`, `reverse`, `run`, `inventory`, `fn test`,
-  `fn ls` and `help`.
+  `fn ls`, `overlay`, `formats update` and `help`.
+- *Host checks*: `onto check --host FILE` resolves source and binding paths
+  relative to a JSON catalogue and compiles it through the optional hexa
+  integration without running a host or sending requests.
 - *Workspace*: the onto files under the project root, plus `-I` and
   `ONTO_PATH`, indexed by header namespace. Named files are read even when
   excluded.
@@ -25,8 +28,12 @@ loading each file with the files it depends on, one command per task, human or
   `FormatError` into diagnostics; the CLI adds no format semantics. `onto run`
   executes one binding or mapping run through the hexa integration and is
   one-shot: without a store, it neither retracts nor holds for approval.
-- *Deferred* (spec-07): re-running against a store, `onto overlay`,
-  `onto formats update`, `.reg` readers, a workspace configuration file, a
+- *Overlays*: `onto overlay` applies reviewed changes to a snapshot, preserving
+  source IDs across moves. `--ids` prints the sidecar; `--json` includes it.
+- *Formats*: `onto run` reads the binding's sidecar. `onto formats update`
+  previews cumulative counts; `-w` replaces the sidecar atomically. Strict
+  runs require approval for switches. Store-backed reruns belong to hosts.
+- *Deferred* (spec-07): `.reg` readers, a workspace configuration file, a
   watch mode and a language server.
 
 Sources: `docs/specs/spec-07-cli.md`, `src/py/onto/cli/`

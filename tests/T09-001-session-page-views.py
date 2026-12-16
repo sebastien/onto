@@ -124,10 +124,131 @@ def testAKeyedFieldTheStoreHoldsNothingOfStillHasTheSystemsElements() -> None:
 	assert [item["statuses"] for item in report["coverage"]] == [["supplied"]]
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def testSystemAndStorePageTheSamePopulationIndependently(remote):
+	from types import SimpleNamespace
+	from onto import Source, loadBinding, loadMapping, loadOntology
+	from onto.handles import sourceQualifiedHandle
+	from onto.integrations.hexa import HexaMappingOperator, ListPage, ViewRead, ViewDocument
+	from onto.integrations.hexa.sessions import Session, SessionViewOperator
+	from onto.ontology import ViewInput
+	from onto.store import StoreOperator
+	from tests.helpers import specExample
+	from tests.sessions import CONTACT, EXCHANGE_MAPPING, REFERENTIAL
+	from tests.store import authorize
+
+	crm = loadOntology([Source("crm.onto", specExample("spec-09-sessions") + """
+Check
+  Id Text {key}
+  Client Contact
+  Passed Boolean
+""")])
+	mapping = loadMapping(crm, FINANCE, Source("crm.map", specExample("spec-09-sessions", 1) + """
+Check -> IdentityCheck
+  Person <- Client
+  Confirmed <- Passed
+"""))
+	binding = loadBinding(crm, Source("crm.bind", """@binding Crm format=json
+Contact <- $ {id=id}
+  Id <- id
+Check <- checks[*] {id=id}
+  Id <- id
+  Client <- ref(Contact, client)
+  Passed <- passed
+"""))
+	ops = StoreOperator([FINANCE], [mapping, EXCHANGE_MAPPING], [REFERENTIAL])
+	bundle = ops.bundle(ops.load([Source("app.store", specExample("spec-09-sessions", 2))]))
+	store = ObservationStore(bundle, FINANCE, authorize)
+	local = sourceQualifiedHandle("Finance/IdentityCheck", SCOPE, "IdentityCheck", "local")
+	store.append(USER, PARTITION, {"requestId": "local", "observations": batch(
+		f"{local}:IdentityCheck\n  Person {CLIENT}\n  Confirmed false", {CLIENT: "Person"})})
+	rows = [{"id": str(i), "client": CONTACT["id"], "passed": True} for i in range(12)]
+	calls = []
+	access = SimpleNamespace(rootHandle=lambda key, value, kind: CLIENT,
+		noticeRecords=lambda event: [{"type": "Crm/Check", "key": event["checkId"]}],
+		fetch=lambda step, value: calls.append(step) or ViewDocument({**CONTACT, "checks": rows}, "crm:checks"),
+		storeRead=lambda body: store.stateMany(USER, body))
+	def send(request, context):
+		page = request["query"]["page"]
+		assert request["query"]["size"] == 10
+		calls.append(page)
+		return {"status": 200, "data": {**CONTACT, "checks": rows[page * 10:][:10]}}
+	options = {"request": {"path": "/contacts/{contactId}", "query": {"page": "{n}", "size": "{limit}"}},
+		"parameters": {"n": ListPage("number"), "limit": ListPage("size")}} if remote else {}
+	item = Session(SessionViewOperator(HexaMappingOperator(crm, FINANCE), mapping,
+		{"contact": ViewRead(ViewInput("contactId", "Crm/Contact", "Id"), [binding], **options)}, access, bundle, SCOPE,
+		operations={"RequestSend": send}))
+	field = "IdentityCheck.Confirmed"
+	if remote:
+		plan = run(item.operator.plan("ClientPage", SEED, [field]))
+		assert plan["steps"][0]["query"] == {"page": 0, "size": 10}
+	first = run(item.open("ClientPage", SEED, [field]))
+	assert first["fields"][field] == ["contact", "store:Client"]
+	assert len(first["facts"]) == 11
+	assert [f["subject"] for f in first["facts"] if f["writable"]] == [local]
+	last = run(item.more("checks", first["pages"]["checks"]["contact"]))
+	assert len(last["facts"]) == 13 and not last["pages"] and calls == ([0, 1] if remote else ["contact"])
+	run(item.notice({"checkId": "11"}))
+	assert calls == ([0, 1, 1] if remote else ["contact", "contact"]) and len(item.report["facts"]) == 13
+
+
 def testStoreReadsPageTheirPopulations() -> None:
 	report = run(operator(seeded(12)).report("ClientPage", SEED, ["IdentityCheck.Confirmed"]))
 	assert len([fact for fact in report["facts"] if fact["field"] == "IdentityCheck.Confirmed"]) == 10
 	assert list(report["pages"]) == ["checks"]
+
+
+def testMoreReadsOnlyTheNextStorePageAndKeepsEarlierFacts():
+	store = seeded(22)
+	item = opened(store)
+	first = item.report
+	def checks(report):
+		return {f["subject"] for f in report["facts"] if f["field"] == "IdentityCheck.Confirmed"}
+	def cursor(report):
+		return report["pages"]["checks"]["store:Client"]
+	assert len(checks(first)) == 10
+	# A concurrent append should not enter the held snapshot.
+	store.append(USER, PARTITION, {"requestId": "late", "observations": batch(
+		f"IdentityCheck_Late:IdentityCheck\n  Person {CLIENT}\n  Confirmed false", {CLIENT: "Person"})})
+	second = run(item.more("checks", cursor(first)))
+	assert checks(first) < checks(second) and len(checks(second)) == 20
+	last = run(item.more("checks", cursor(second)))
+	assert checks(second) < checks(last) and len(checks(last)) == 22
+	assert "IdentityCheck_Late" not in checks(last) and not last["pages"]
+	assert len(checks(first)) == 10
+	assert [f for f in last["facts"] if f["holder"] == "Crm"] == [f for f in first["facts"] if f["holder"] == "Crm"]
+	assert len([c for c in last["calls"] if c.get("partition") == PARTITION]) == 3
+
+
+def testNoticesRefreshOnlyAffectedReadsAndAllHeldPages():
+	store = seeded(12)
+	item = session(store)
+	access = item.operator.access
+	calls, fetch, read = [], access.fetch, access.storeRead
+	access.fetch = lambda step, value: calls.append(step) or fetch(step, value)
+	access.storeRead = lambda body: calls.append("store") or read(body)
+	first = run(item.open("ClientPage", SEED))
+	run(item.more("checks", first["pages"]["checks"]["store:Client"]))
+	calls.clear()
+	run(item.notice({"records": [{"type": "Crm/Contact", "key": "other"}]}))
+	assert calls == []
+	run(item.notice({"records": [{"type": "Crm/Contact", "key": "c-21"}]}))
+	assert calls == ["contact"]
+	store.append(USER, PARTITION, {"requestId": "late", "observations": batch(
+		f"IdentityCheck_Late:IdentityCheck\n  Person {CLIENT}\n  Confirmed false", {CLIENT: "Person"})})
+	report = run(item.notice({"partitions": [PARTITION]}))
+	assert calls == ["contact", "store", "store"]
+	assert len([f for f in report["facts"] if f["field"] == "IdentityCheck.Confirmed"]) == 13
+
+
+def testMoreCannotCrossAPurge():
+	store = seeded(11)
+	item = opened(store)
+	cursor = item.report["pages"]["checks"]["store:Client"]
+	store.purge(USER, PARTITION, {"generation": 1, "reason": "retention"})
+	store.append(USER, PARTITION, {"generation": 2, "requestId": "new",
+		"observations": batch(f"{CLIENT}.Investor.RiskTolerance High", {CLIENT: "Person"})})
+	assert run(item.more("checks", cursor))["gaps"][-1]["reason"] == "Store.purged"
 
 
 # -----------------------------------------------------------------------------
@@ -233,6 +354,34 @@ def testAnUnansweredAppendIsRetriedOnceWithItsRequestId(failures: int, outcome: 
 # BUNDLES
 #
 # -----------------------------------------------------------------------------
+
+
+def testDirectSourceUpdateRefreshesContactButKeepsStorePages():
+	from onto.integrations.hexa import Operation, ViewRead
+	from onto.integrations.hexa.sessions import Session
+	from tests.sessions import BINDING, CONTACT
+
+	host = operator(seeded(12))
+	current, calls = dict(CONTACT), []
+	def send(request, context):
+		calls.append(request["method"])
+		if request["method"] == "PUT":
+			current.update(request["body"])
+		return {"status": 200, "data": dict(current)}
+	read = ViewRead(host.reads["contact"].input, [BINDING], request={"path": "/contacts/{contactId}"})
+	edit = Operation("update", "Crm/Contact", [BINDING], {"method": "PUT", "path": "/contacts/{Id}", "body": "{body}"}, read="contact")
+	item = Session(type(host)(host.mapper, host.mapping, {"contact": read}, host.access, host.bundle, host.scope,
+		operations={"RequestSend": send}, writes={"edit": edit}))
+	first = run(item.open("ClientPage", SEED))
+	run(item.more("checks", first["pages"]["checks"]["store:Client"]))
+	change = {"effect": "update", "type": "Crm/Contact", "subject": {"handle": "Contact_c_2D21"},
+		"changes": [{"p": "FamilyName", "was": CONTACT["familyName"], "v": "Jones"}]}
+	assert run(item.changeSource(change, dryRun=True))["operations"][0]["status"] == "planned"
+	assert calls == ["GET", "GET"]
+	assert run(item.changeSource(change))["operations"][0]["status"] == "applied"
+	assert calls == ["GET", "GET", "GET", "PUT", "GET", "GET"]
+	assert [f["value"] for f in item.report["facts"] if f["field"] == CRM_FIELDS[0]] == ["Jones"]
+	assert len([f for f in item.report["facts"] if f["field"] == STORE_FIELDS[1]]) == 12
 
 
 def testASessionBundleCarriesTheStoreAndPageHints() -> None:

@@ -295,7 +295,7 @@ projection and a writing binding produce documents for another system.
 | Component | What it provides |
 | --- | --- |
 | Formats | `.onto`, `.obs`, `.bind`, `.map`, `.fn`, `.ref`, `.store` (text and JSON), plus `.inv`, `.formats`, `.ids`, `.reg` sidecars; JSON schemas in `src/json/` |
-| Observation store | A protocol for keeping observations online, in partitions around key entities, with authorization, lifecycle, redaction and erasure ([spec-08](specs/spec-08-store.md)) |
+| Observation store | `onto-storage` owns storage development. [Spec-08](specs/spec-08-store.md) defines the compatibility baseline for partitions, authorization and lifecycle. The embedded stores are deprecated. |
 | Sessions | A client runtime combining a store's systems into one state: each slot read from and changed through the system that holds it, with list views, pages and change notices ([spec-09](specs/spec-09-sessions.md)) |
 | Operations | Writing the slots another system holds through its API: reversed mappings, request bodies written by bindings, fresh reads and confirmations ([spec-10](specs/spec-10-operations.md)) |
 | Python library (`onto`) | Parse, validate, format and convert each format; reconcile observations; diff ontologies; coverage; mapping reversal; function execution. Standard library only, Python ≥ 3.14 |

@@ -304,6 +304,13 @@ export function reconcileObservations(model, observations, mode = "lenient") {
 		}
 	});
 	const marked = claims.map((claim, index) => conflicted.has(index) ? { ...claim, conflict: true } : claim);
+	for (const claim of claims) {
+		if (!claim.p || !/\.(Low|High)$/.test(claim.p)) continue;
+		const whole = { ...claim, p: claim.p.slice(0, claim.p.lastIndexOf(".")) };
+		if (!earlierBySlot.has(claimSlot(whole))) continue;
+		const attr = attrOf(whole, registry);
+		if (attr?.range || attr?.numericRange) throw new Error(`range.mixed: '${claim.s}.${whole.p}' has both a whole range and separate bounds`);
+	}
 	return {
 		format: OBSERVATIONS_FORMAT, obs: clone(observations.obs), sources: { ...observations.sources },
 		instances: markImplicit(registry, marked), claims: clone(marked).sort((a, b) => a.n - b.n), retractions: [], warnings,

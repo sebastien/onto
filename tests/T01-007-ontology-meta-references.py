@@ -44,6 +44,31 @@ def ontology():
 	return loadOntology([Source("main.onto", "@ontology A\n" + BODY), Source("meta.onto", meta)])
 
 
+def testStructureFieldsAndParticipationCounts():
+	header = "@ontology A rel=1:*\n"
+	meta = metaDeclarations(loadOntology([Source("header", header)]))
+	model = loadOntology([Source("meta", meta), Source("body", header + """Address =
+  1 Street Text -- Street name
+  * Contacts Person
+Alias = Address
+Person
+Person -knows-> Person
+Person -trusts-> Person ?:1
+Question
+  ItemField Meta/Field
+""")])
+	text = metaObservations(model)
+	assert "Address__Street:Meta/Field\n  Path Address.Street\n  IsRequired true\n  IsMultiple false\n  Description Street name" in text
+	assert "Address hasField Address__Street" in text and "Alias hasField" not in text
+	assert "Address__Street hasDimension Text" in text and "Address__Contacts refersTo Person" in text
+	claims = loadObservations(model, Source("meta.obs", text)).claims
+	assert {c["s"]: c["v"] for c in claims if c.get("p") == "ParticipationCounts" and c["s"].startswith("Person__")} == {
+		"Person__knows__Person": "1:*", "Person__trusts__Person": "?:1"}
+	loadObservations(model, Source("question", "@obs A\nq:Question\n  ItemField Address__Street:Meta/Field\n"))
+	with pytest.raises(FormatError, match="meta.unresolved"):
+		loadObservations(model, Source("question", "@obs A\nq:Question\n  ItemField Address__Missing:Meta/Field\n"))
+
+
 def observe(text: str, mode: str = "strict"):
 	return loadObservations(ontology(), Source("q.obs", "@obs A\n" + text), mode)
 

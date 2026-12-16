@@ -40,6 +40,36 @@ function prune(fields) {
 	}
 }
 
+const fieldAt = (object, path) => path.reduce((node, key) => node != null && Object.hasOwn(node, key) ? node[key] : undefined, object);
+
+/** Restore only declared wire positions, never the rest of a read object. */
+export function restoreWire(wire, original, body, changes, spellings) {
+	for (const [key, source, target, nullable, reference] of wire.leaves) {
+		const parent = fieldAt(original, source.slice(0, -1));
+		const value = Object.hasOwn(changes, key) ? changes[key] : nullable && parent === null ? null : fieldAt(original, source);
+		if (value === null) {
+			const path = nullable ? target.slice(0, -1) : target;
+			place(body, path.slice(0, -1), { [path.at(-1)]: null });
+		} else if (value === undefined) {
+			if (fieldAt(body, target) !== undefined) throw new Error(`operation.wire: unexpected ${key}`);
+			if (target.length > 1 && parent && typeof parent === "object" && !Array.isArray(parent) && !Object.keys(parent).length)
+				place(body, target.slice(0, -1), {});
+		} else if (reference && Object.hasOwn(changes, key)) continue;
+		else if (reference && Number.isSafeInteger(value) && fieldAt(body, target) === String(value))
+			place(body, target.slice(0, -1), { [target.at(-1)]: value });
+		else if (!jsonEqual(fieldAt(body, target), value)) throw new Error(`operation.wire: changed spelling of ${key}`);
+		else if (Object.hasOwn(changes, key) && Object.hasOwn(spellings, key))
+			place(body, target.slice(0, -1), { [target.at(-1)]: spellings[key] });
+	}
+	if (wire.version) {
+		const [source, target] = wire.version, version = fieldAt(original, source);
+		if (version !== undefined) {
+			if (!Number.isSafeInteger(version) || version <= 0) throw new Error("operation.wire: invalid version");
+			place(body, [], { [target]: version });
+		}
+	}
+}
+
 /** A fragment's fields with nulls, absences and the raw spellings of unchanged values; adds the written keys to `emitted`. */
 function restore(scope, fragment, row, emitted) {
 	const fields = structuredClone(fragment.fields);

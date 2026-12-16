@@ -260,6 +260,10 @@ expression, usable wherever a type is: `Age Range<Years>`, or named,
   vocabulary. Ranges do not nest, and `T` is not written in place (`Range<A|B>`).
 - Qualifiers of `T`, of the range's aliases and of its uses apply to both bounds:
   a range has one currency, unit and period.
+- On a single-valued range attribute `Attr`, `Attr.Low` and `Attr.High`
+  address optional scalar bounds of type `T`. These paths also work through
+  aliases, facets and structures. A collection of ranges has no single pair
+  of bounds.
 - Values are written as in `valid=`: `low..high`, `low..` (no high bound),
   `..high` (no low bound); a single value `v` is the range `v..v`. Bounds are
   inclusive, and `low <= high` (in declared order for a vocabulary), except
@@ -1042,8 +1046,14 @@ copied as text.
 Meta/Concept {layer=Reference}
   1 Path Meta/Path {id=key}
   1 Kind Meta/Concept/Kind
+  ? ParticipationCounts Text
   ? Description Text
 Meta/Attribute {layer=Reference}
+  1 Path Meta/Path {id=key}
+  1 IsRequired Boolean
+  1 IsMultiple Boolean
+  ? Description Text
+Meta/Field {layer=Reference}
   1 Path Meta/Path {id=key}
   1 IsRequired Boolean
   1 IsMultiple Boolean
@@ -1061,6 +1071,9 @@ Meta/Dimension {layer=Reference}
   ? Description Text
 Meta/Concept -hasAttribute/isAttributeOf-> Meta/Attribute 1:*
 Meta/Concept -hasRole/isRoleOf-> Meta/Role 1:*
+Meta/Dimension -hasField/isFieldOf-> Meta/Field 1:*
+Meta/Field -hasDimension/isDimensionOf-> Meta/Dimension *:?
+Meta/Field -refersTo/isReferredToBy-> Meta/Concept *:?
 Meta/Attribute -hasDimension/isDimensionOf-> Meta/Dimension *:?
 Meta/Attribute -refersTo/isReferredToBy-> Meta/Concept *:?
 Meta/Role -refersTo/isReferredToBy-> Meta/Concept *:?
@@ -1075,7 +1088,8 @@ namespace and header); `onto meta` prints the instances as
 
 | Instance | One per | Notes |
 | --- | --- | --- |
-| `Meta/Concept` | Entity, facet, relation (n-ary or binary) | `Kind` is `Entity`, `Facet` or `Relation` |
+| `Meta/Concept` | Entity, facet, relation (n-ary or binary) | `Kind` is `Entity`, `Facet` or `Relation`. Only binary relations carry `ParticipationCounts`, the effective `L:R` including the header default. |
+| `Meta/Field` | Field of a declared structure | Same cardinality flags, description and type links as an attribute. `hasField` links the declaring dimension to the field. |
 | `Meta/Attribute` | Attribute, on the concept that declares it | `IsRequired` for `1` and `+`, `IsMultiple` for `*` and `+`; roles are not attributes |
 | `Meta/Role` | Participant of a relation, on the relation | A role of an n-ary relation, or an end of a binary relation, named as its [roles](#binary-shorthand) are (`Subject` and `Object` when both ends have the same type). `IsRequired` and `IsMultiple` read the participant cardinality (default `1`) as an attribute's; each end of a binary relation is `1`, as a link has one subject and one object |
 | `Meta/Dimension` | Built-in type in use, type declaration, vocabulary written in an attribute | `Kind` is `Builtin`, `Vocabulary`, `Value` (a named scalar), `Structure` or `Range`; an alias takes the kind and values of what it names. `Range<T>` written in an attribute is one dimension per `T`, with path `Range<T>` and handle `<T handle>__Range` |
@@ -1101,8 +1115,10 @@ namespace and header); `onto meta` prints the instances as
 - `extends` links a vocabulary [extension](#extensions) to the vocabulary it
   extends, whose `Values` include the extension's.
 - `Description` is the element's doc string.
-- Inherited attributes are not repeated on specialisations, structure fields
-  are not described, and the `Meta` domain describes itself as any other domain.
+- Inherited attributes are not repeated on specialisations, nor structure
+  fields on aliases. A consumer with `ItemField Meta/Path` can migrate to
+  `ItemField Meta/Field`, replacing `Address.Street` with a reference to
+  `Address__Street:Meta/Field`. The `Meta` domain describes itself too.
 
 When an ontology declares the `Meta` domain (`onto meta --decl`), observations
 checked against it may refer to its records, e.g. a question that

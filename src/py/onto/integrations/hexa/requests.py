@@ -150,13 +150,15 @@ def requestTemplate(read: ViewRead | ListRead) -> dict:
 	return {"method": read.request.get("method", "GET"), **{key: read.request[key] for key in REQUEST_KEYS[1:] if key in read.request}}
 
 
-def requestFor(read: ViewRead, value: object) -> dict:
+def requestFor(read: ViewRead, value: object, page=None) -> dict:
 	"""A read's `RequestSend` request for an input value; hexa's `p` encodes the path segment."""
 	request, literals = requestTemplate(read), read.request["path"].split("{" + read.input.name + "}")
 	parts = [literals[0]]
 	for literal in literals[1:]:
 		parts += [Interpolation(value, read.input.name), literal]
-	return {key: p(Template(*parts)) if key == "path" else item if key in ("method", "api") else templateFill(item, read.input.name, value)
+	values = {read.input.name: value, **(page or {})}
+	return {key: p(Template(*parts)) if key == "path" else item if key in ("method", "api") else
+		templateFillMany(item, values, "null", {}) if page else templateFill(item, read.input.name, value)
 		for key, item in request.items()}
 
 

@@ -11,6 +11,7 @@ from hexa.http import CODES
 from hexa.runtime import run
 
 from ...handles import derivedHandle, handleKey
+from ...observations.model import canonicalNumber
 from ...observations.operations import observationsFromJson
 from ...ontology.model import Ontology
 from ...text import FormatError
@@ -19,7 +20,7 @@ from .model import BindingProgram
 from .requests import requestFor, valueText, writeRequest
 from .stages import cleanValue
 from .vocabulary import isAbsent
-from .writing import BindingWriteProgram, at, pointerSteps
+from .writing import BindingWriteProgram, at, pointerSteps, restoreWire
 
 # -----------------------------------------------------------------------------
 #
@@ -174,6 +175,13 @@ class SourceChange:
 		if not isinstance(self.arguments, dict) or self.arguments.keys() - declared:
 			raise ValueError("operation.arguments: undeclared arguments")
 		self.changes = {i["p"]: i["v"] for i in items}
+		self.spellings = {}
+		for name in self.names:
+			wire = catalogue.programs[name].wire
+			for slot in wire["numbers"] if wire else ():
+				if isinstance(value := self.changes.get(slot), str):
+					self.changes[slot] = canonicalNumber(value)
+					self.spellings[slot] = value
 		self.seen = {i["p"]: i["was"] for i in items if "was" in i}
 		if self.effect == "create":
 			if "subject" in change or self.seen:
@@ -233,7 +241,10 @@ class SourceChange:
 			document = (self.readDocument(op.read, self.value, ["RequestSend", request], answer)["document"]
 				if self.readDocument else answer["data"])
 		try:
-			return await recordsFor(self.effects, self.catalogue.readPrograms[op.read], document)
+			records = await recordsFor(self.effects, self.catalogue.readPrograms[op.read], document)
+			if op.preserveWire and self.handle in records:
+				records[self.handle]["original"] = document
+			return records
 		except Failure as error:
 			if error.kind in (Failure.Cancel, Failure.Defect):
 				raise
@@ -269,6 +280,8 @@ class SourceChange:
 				values[self.key] = self.value
 			if program.body:
 				values["body"] = await bodyFor(self.effects, program.body, records, self.handle, assigned)
+				if program.wire:
+					restoreWire(program.wire, row["original"], values["body"], assigned, self.spellings)
 			request = writeRequest(op.request, values)
 			if dry:
 				return entry | {"status": "planned", "request": request}

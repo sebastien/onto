@@ -1266,7 +1266,7 @@ class HexaViewOperator:
 
 	async def runReads(self, view: str, seed: dict, fields: list[str] | None = None, now: str | None = None, *,
 		fetch=None, operations: dict | None = None, record=None, replay: list | None = None, signal=None, policy: dict | None = None,
-		planned: dict | None = None):
+		planned: dict | None = None, cache=None, pageOutput=None, requests=None):
 		"""Return the plan/receipts, reconciled state and read outcomes before rooted projection.
 
 		One hexa run reads, binds and maps. A read with a request template is a `RequestSend` effect; another read is
@@ -1312,17 +1312,28 @@ class HexaViewOperator:
 				names = [name for name in steps if waves[name] == wave]
 				items, effects = [], {}
 				for name in names:
-					values[name] = operator.readValues(name, providers[name], param, seed, outputs)
-					for value in values[name]:
-						item = operator.readEffect(name, value)
-						items.append((name, value, item))
+					inputs = operator.readValues(name, providers[name], param, seed, outputs)
+					values[name] = [(value, page) for value in inputs for page in (requests or {}).get(name, [None])]
+					for value, page in values[name]:
+						key = (name, json.dumps(value, sort_keys=True), json.dumps(page, sort_keys=True))
+						if cache is not None and key in cache["previous"]:
+							items.append((name, value, key, {"held": cache["previous"][key]}))
+							continue
+						item = operator.readEffect(name, value, page)
+						items.append((name, value, key, item))
 						if "key" in item and item["key"] not in sent:
 							effects.setdefault(item["key"], item["effect"])
 				sent.update(zip(effects, (yield from send(env, list(effects.values()))) if effects else ()))
 				for name in names:
 					outputs[name] = []
-				for name, value, item in items:
-					output = yield from operator.readProcess(env, name, value, item, sent.get(item.get("key")))
+				for name, value, key, item in items:
+					output = item.get("held")
+					if output is None:
+						output = yield from operator.readProcess(env, name, value, item, sent.get(item.get("key")))
+					if cache is not None:
+						cache["system"][key] = output
+					if pageOutput:
+						output = pageOutput(name, output, len(outputs[name]))
 					if "related" in output:
 						limit = operator.views[view].max or 100
 						if len(output["related"]) > limit:
@@ -1341,10 +1352,11 @@ class HexaViewOperator:
 				outcomes[name].append(ReadOutcome(set(), "empty" if read.key in emptyInputs else "unavailable"))
 				if read.key not in emptyInputs:
 					result["gaps"].append({"step": name, "reason": "MissingInput", "input": read.input.name})
-			for value, output in zip(values[name], outputs[name]):
+			for (value, page), output in zip(values[name], outputs[name]):
 				if isinstance(read, ListRead):
 					self.listRows(view, result, read, output)
-				receipt = {"step": name, "input": {read.input.name: value}, **self.describeRead(name, value), "status": output["status"]}
+				description = requestFor(read, value, page) if page else self.describeRead(name, value)
+				receipt = {"step": name, "input": {read.input.name: value}, **description, "status": output["status"]}
 				calls.append(receipt)
 				result["gaps"].extend(output["gaps"])
 				if output["status"] == "ok":
@@ -1397,7 +1409,7 @@ class HexaViewOperator:
 		return list(dict.fromkeys(item for provider in providers for output in outputs.get(provider, ()) if output["status"] == "ok"
 			for item in (output["related"] if isinstance(self.reads[provider], ListRead) and self.reads[name].key != param.key else output["discovered"])))
 
-	def readEffect(self, name: str, value: object) -> dict:
+	def readEffect(self, name: str, value: object, page=None) -> dict:
 		"""The effect a read needs, `[operation, ...arguments]`, keyed so that equal requests are sent once."""
 		read = self.reads[name]
 		if isinstance(read, ListRead) and value.get("empty"):
@@ -1408,7 +1420,7 @@ class HexaViewOperator:
 				effect = ["KeyQuery", {"read": name, "request": listRequestFor(read, value["parameters"]), "keys": value["keys"]}]
 			else:
 				effect = ["DocumentFetch", name, value] if read.request is None else ["RequestSend", listRequestFor(read, value["parameters"])
-					if isinstance(read, ListRead) else requestFor(read, value)]
+					if isinstance(read, ListRead) else requestFor(read, value, page)]
 		except Failure as failure:
 			return {"failure": failure}
 		return {"effect": effect, "key": json.dumps(effect, sort_keys=True)}

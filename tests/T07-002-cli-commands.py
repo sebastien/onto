@@ -26,6 +26,29 @@ LAID_OUT = (
 )
 
 
+def test_check_host_compiles_relative_bindings_without_running_requests(tmp_path):
+	pytest.importorskip("hexa.shapes")
+	for index, name in enumerate(("crm.onto", "read.bind", "body.bind")):
+		(tmp_path / name).write_text(specExample("spec-10-operations", index))
+	path = tmp_path / "host.json"
+	edit = {"effect": "update", "subject": "Crm/Contact", "read": "contact", "body": ["body.bind"],
+		"request": {"method": "PUT", "path": "/contacts/{Id}", "body": "{body}"}}
+	host = {"ontology": "crm.onto", "reads": {"contact": {"input": {"name": "id", "path": "Crm/Contact", "attr": "Id"},
+		"bindings": ["read.bind"], "request": {"path": "/contacts/{id}"}}}, "operations": {"edit": edit}}
+	path.write_text(json.dumps(host))
+	assert onto("check", "--host", str(path))[0] == 0
+	edit["request"]["path"] = "/contacts/{Missing}"
+	path.write_text(json.dumps(host))
+	status, _, err = onto("check", "--host", str(path))
+	assert status == 1 and "operation.request" in err
+	host["operations"] = {}
+	host["reads"]["contact"]["input"]["attr"] = "Missing"
+	path.write_text(json.dumps(host))
+	assert onto("check", "--host", str(path))[0] == 1
+	path.write_text('{"reads": {}, "reads": {}}')
+	assert "duplicate" in onto("check", "--host", str(path))[2]
+
+
 def test_fmt_keeps_hand_edited_files_as_written(workspace):
 	# NOTE: The spec examples are laid out: comments, order and record forms stay.
 	for path in ("finance/finance.onto", "finance/statement.obs", "finance/exchange-finance.map", "finance/market-ids.ref"):
@@ -262,6 +285,17 @@ def test_meta_declarations_and_observations_validate(workspace):
 	(workspace / "finance/finance-meta.obs").write_text(observations)
 	status, _, err = onto("check", "finance/finance-meta.obs")
 	assert status == 0, err
+
+
+def test_check_flags_stale_generated_meta_even_when_checking_the_main_file(workspace):
+	main = "finance/finance.onto"
+	path = workspace / "finance/meta.onto"
+	current = onto("meta", "--decl", main)[1]
+	path.write_text(current.replace("ParticipationCounts", "OldCounts"))
+	status, _, err = onto("check", main)
+	assert status == 1 and "meta.stale" in err and "meta --decl" in err
+	path.write_text(current + "\n// Local comment\n")
+	assert onto("check", main)[0] == 0
 
 
 def test_meta_describes_concepts_attributes_and_dimensions(workspace):

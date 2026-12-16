@@ -52,7 +52,9 @@ Investing/Investor of Person
   | `Attr => NewName` | Move and rename to `E.F.NewName` |
   | `Attr [annotations] [-- doc]` | Move; annotations/doc are added to or replace the source's |
 
-- Facet blocks for the same facet in several overlay files are combined.
+- Facet blocks for the same facet are combined across the batch. They must
+  agree on the subject, any shared annotation keys and any supplied docs.
+  Conflicts are errors regardless of file order.
 
 ### Value types and structures
 
@@ -91,7 +93,9 @@ flat fields, or make old observation payloads valid against the new shape.
 
 ## Application
 
-`OverlayApply` runs after the source import and before normalisation:
+`applyOverlay(ontology, sources)` runs after the source import and before
+normalisation. It returns a validated copy. The [CLI](spec-07-cli.md)
+accepts the base ontology followed by one or more overlay files.
 
 1. Add/refine value types; apply attribute retyping against pre-move paths.
 2. Resolve each facet subject and attribute; declare each facet and move (and

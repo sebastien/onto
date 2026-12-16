@@ -43,7 +43,10 @@ D3 (sessions over several sources).
 - **Limits and pages.** Views hint page sizes and the largest page; list
   views and populations are read a page at a time.
 - **Notices.** They drop the outputs of the reads they concern, and the
-  session reruns what used them.
+  session reruns what used them, preserving page depths. During migration
+  to `onto-storage`, keep `storeRead` and `storeAppend` as host hooks:
+  recording and replay belong to the host, avoiding another embedded
+  store adapter.
 - **Changes.** Spec-02 fragments with slot versions, appended per home
   partition. System-held slots stay read-only until operations are specified.
 
