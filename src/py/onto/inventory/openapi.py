@@ -8,11 +8,12 @@ from typing import Any
 from urllib.parse import unquote
 
 from ..binding.model import Binding
+from ..expressions import printDocumentPath
 from ..ontology.model import Ontology
 from ..ontology.operations import loadOntology
 from ..text import Source, isName
 from .model import FIELD_TYPES, Inventory, InventoryField
-from .operations import EACH, ROOT, Steps, defaultBinding, fieldSteps, jsonType, pascalCase, pathText
+from .operations import EACH, ROOT, Steps, defaultBinding, fieldSteps, jsonType, pascalCase
 
 # -----------------------------------------------------------------------------
 #
@@ -147,7 +148,7 @@ class OpenApiWalker:
 		"""Record `kind` at `steps`, with the priority of sample inventories for mixed types."""
 		if not steps:
 			return
-		path = pathText(steps)
+		path = printDocumentPath(steps)
 		old = self.fields.get(path)
 		if not old or FIELD_TYPES.index(kind) < FIELD_TYPES.index(old[0]):
 			self.fields[path] = kind, builtin
@@ -170,7 +171,7 @@ class OpenApiWalker:
 			target, name = self.resolve(ref)
 			if ref in seen:
 				self.addField(steps, "object", None)
-				self.opaque.setdefault(pathText(steps or [ROOT]), "recursive reference")
+				self.opaque.setdefault(printDocumentPath(steps or [ROOT]), "recursive reference")
 				return
 			self.walk(target, steps, seen | {ref}, name or component, name or identity)
 			if "properties" not in schema:
@@ -180,7 +181,7 @@ class OpenApiWalker:
 			raise ValueError("expected a nonempty schema identifier")
 		if component or "$id" in schema:
 			# NOTE: A composed declaration owns the record even when its first branch references a base type.
-			self.origins.setdefault(pathText(steps or [ROOT]), (component, identity))
+			self.origins.setdefault(printDocumentPath(steps or [ROOT]), (component, identity))
 		composed = False
 		for keyword in COMPOSITIONS:
 			branches = schema.get(keyword, [])
@@ -207,9 +208,9 @@ class OpenApiWalker:
 			self.addField(steps, "object", None)
 			if not steps:
 				self.root = True
-			self.origins.setdefault(pathText(steps or [ROOT]), (component, identity))
+			self.origins.setdefault(printDocumentPath(steps or [ROOT]), (component, identity))
 			if not props:
-				self.opaque.setdefault(pathText(steps or [ROOT]), "variable-key map" if "additionalProperties" in schema else "no properties")
+				self.opaque.setdefault(printDocumentPath(steps or [ROOT]), "variable-key map" if "additionalProperties" in schema else "no properties")
 			for key, child in sorted(props.items()):
 				if key:
 					self.walk(child, steps + [key], seen, None, identity + "/" + pointerEscape(key))
@@ -252,8 +253,8 @@ def draftFromOpenApi(document: Any, selector: str, namespace: str, status: str |
 	if unsupported:
 		raise ValueError("unsupported " + ", ".join(f"field {path} ({walker.opaque.get(path, 'no properties')})" for path in unsupported))
 	binding = defaultBinding(inventory, namespace, root=walker.root)
-	scoped = {pathText(scope.path["path"]) for scope in binding.scopes}
-	records = ([pathText([ROOT])] if walker.root else []) + [path for path in objects if paths[path][-1] == EACH]
+	scoped = {printDocumentPath(scope.path["path"]) for scope in binding.scopes}
+	records = ([printDocumentPath([ROOT])] if walker.root else []) + [path for path in objects if paths[path][-1] == EACH]
 	notes = [f"{path}: record omitted, it has no scalar key candidate" for path in records if path not in scoped]
 	if not records:
 		notes.append(f"{selector}: no record, the schema is not an object or a list of objects")
@@ -262,7 +263,7 @@ def draftFromOpenApi(document: Any, selector: str, namespace: str, status: str |
 	owners: dict[str, tuple[str | None, str]] = {}
 	for scope in binding.scopes:
 		steps = scope.path["path"]
-		component, identity = walker.origins[pathText(steps)]
+		component, identity = walker.origins[printDocumentPath(steps)]
 		if component:
 			identity = (identifiers or {}).get(component, identity)
 		name = (names or {}).get(component, pascalCase(component) if component else scope.type.split("/")[-1])
@@ -279,7 +280,7 @@ def draftFromOpenApi(document: Any, selector: str, namespace: str, status: str |
 		attributes = declarations.setdefault(name, {})
 		for line in scope.lines:
 			rest = line.expr["path"]
-			builtin = walker.fields[pathText(([] if steps == [ROOT] else steps) + rest)][1]
+			builtin = walker.fields[printDocumentPath(([] if steps == [ROOT] else steps) + rest)][1]
 			card = "* " if EACH in rest else ""
 			attributes[line.target] = f"  {card}{line.target} {builtin}"
 			ids[scope.type + "." + line.target] = identity + "/" + "/".join(pointerEscape(k) if isinstance(k, str) else "items" for k in rest)

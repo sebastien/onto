@@ -292,4 +292,9 @@ def printExpression(expr: Expression, *, binding: bool = False, field: bool = Tr
 	return spellExpression(expressionFromJson(expr, binding=binding, field=field))
 
 
+def printDocumentPath(steps: list[str | dict[str, Any]]) -> str:
+	"""Print document path `steps` in binding syntax; the root is `$`."""
+	return printExpression({"path": steps}, binding=True) if steps else "$"
+
+
 # EOF

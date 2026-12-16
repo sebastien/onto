@@ -380,6 +380,8 @@ Print a coverage table, tab-separated:
   sidecar, or `--inventory`); `uninventoried` rows for fields read but not
   inventoried; `unassigned` rows for the ontology elements no line assigns.
   Without an inventory, only the ontology side.
+- **Ranges**, in both: a range may be open-ended, so a line for either bound
+  (`Price.Low`) assigns it.
 - **Observations**: the coverage of a flat `--view VIEW` (required), with columns
   `path`, `subject`, `ctx`, `status` and `note` (`conflict`, `partial`).
   For seeded coverage of a rooted view, use

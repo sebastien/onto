@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("hexa.shapes")
 
 from onto import Source, loadBinding, loadMapping, loadOntology  # noqa: E402
-from onto.integrations.hexa import HexaMappingOperator, HexaViewOperator, ViewRead  # noqa: E402
+from onto.handles import sourceQualifiedHandle  # noqa: E402
+from onto.integrations.hexa import HexaMappingOperator, HexaViewOperator, ViewDocument, ViewRead  # noqa: E402
 from onto.ontology import ViewInput  # noqa: E402
 from tests.helpers import specExample  # noqa: E402
 from tests.reach import (  # noqa: E402
@@ -140,5 +142,35 @@ def test_a_list_view_is_seeded_by_its_list_read_of_the_keys_rows():
 def test_reach_needs_a_source_key():
 	with pytest.raises(ValueError, match="must be marked"):
 		exchange().reach(ViewInput("code", "Exchange/Issuer", "Code"))
+
+
+@pytest.mark.parametrize(("lines", "found"), [
+	("  Price.Low <- Minimum\n", {"Price.Low": "1"}),
+	("  Price.High <- Maximum\n", {"Price.High": "2"}),
+	("  Price.Low <- Minimum\n  Price.High <- Maximum\n", {"Price.Low": "1", "Price.High": "2"}),
+	('  Price <- "3.."\n', {"Price": "3.."}),
+], ids=["low", "high", "both", "whole"])
+def test_an_open_ended_range_lists_the_bounds_its_lines_write_and_retrieves_them(lines, found):
+	source = loadOntology([Source("source.onto", "@ontology Source\nRow\n  Id Text {key}\n  Minimum Number\n  Maximum Number\n")])
+	target = loadOntology([Source("target.onto", """@ontology Target
+@use Source as S
+Offer
+  Price Range<Number>
+@view Page(id: S/Row.Id)
+  offer: Offer
+  offer.Price
+""")], [source])
+	mapping = loadMapping(source, target, Source("offers.map", "@mapping Source -> Target\nRow -> Offer\n" + lines))
+	binding = loadBinding(source, Source("rows.bind", "@binding Source format=json\nRow <- $ {id=id}\n  Id <- id\n  Minimum <- min\n  Maximum <- max\n"))
+	param = ViewInput("id", "Source/Row", "Id")
+	access = SimpleNamespace(rootHandle=lambda key, value, kind: sourceQualifiedHandle(kind, "Source", "Row", value),
+		fetch=lambda step, value: ViewDocument({"id": value, "min": 1, "max": 2}, "rows"))
+	operator = HexaViewOperator(HexaMappingOperator(source, target), mapping, {"row": ViewRead(param, [binding])}, access)
+	# Selecting the range finds it whole or by the bounds it has, which reach names beside it.
+	assert operator.reach(param, depth=0)["fields"]["Offer"] == {member: ["row"] for member in sorted({"Price", *found})}
+	report = asyncio.run(operator.report("Page", {"id": "r1"}))
+	assert {fact.get("member", "Price"): fact["value"] for fact in report["facts"]} == found
+	assert (report["coverage"][0]["statuses"], report["gaps"]) == (["supplied"], [])
+
 
 # EOF

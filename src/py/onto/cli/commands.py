@@ -131,7 +131,7 @@ def textual(ws: Workspace, entry: Entry, observations: Observations) -> bool:
 	return False
 
 
-def coverageRows(report: CoverageReport) -> list[Row]:
+def coverageTable(report: CoverageReport) -> list[Row]:
 	"""Coverage rows, then unassigned targets and uninventoried paths."""
 	rows = [{"source": row.source, "target": row.target or "", "status": row.status, "note": row.note or ""} for row in sorted(report.rows, key=lambda row: (row.source, row.target or ""))]
 	rows += [{"source": "", "target": path, "status": "unassigned", "note": ""} for path in report.unassigned]
@@ -489,7 +489,7 @@ class Commands:
 		else:
 			inventory = self.inventory(entry)
 			report = bindingCoverage(context.ontology, model, inventory)
-		return Result(columns=COVERAGE_COLUMNS, rows=coverageRows(report), checked=1)
+		return Result(columns=COVERAGE_COLUMNS, rows=coverageTable(report), checked=1)
 
 	def inventory(self, entry: Entry) -> Inventory | None:
 		"""The inventory named by --inventory, else the binding's `.inv` sidecar."""

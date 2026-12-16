@@ -35,8 +35,9 @@ from .operations import (  # noqa: E402
 )
 from .vocabulary import BindingCodes, MappingCodes, vocabularyConformance  # noqa: E402
 from .writing import BindingWriteProgram  # noqa: E402
-from .catalogue import ListDirection, ListFilter, ListKeys, ListPage, ListRead, ListSearch, ListSort, Operation, OperationCatalogue  # noqa: E402
-from .views import HexaViewOperator, ViewDocument, ViewRead, ViewReadError  # noqa: E402
+from .catalogue import ListDirection, ListFilter, ListKeys, ListPage, ListRead, ListSearch, ListSort, Operation, OperationCatalogue, ViewRead  # noqa: E402
+from .responses import ViewDocument, ViewReadError  # noqa: E402
+from .views import HexaViewOperator  # noqa: E402
 
 __all__ = [
 	"IntegrationUnavailable", "CompileError", "BindingCodes", "MappingCodes", "vocabularyConformance",

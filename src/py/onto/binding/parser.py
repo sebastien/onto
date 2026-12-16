@@ -53,7 +53,7 @@ def bindingHeader(header: dict[str, str | int]) -> dict[str, str | int]:
 	return result
 
 
-def documentPath(text: str) -> Expression:
+def parseDocumentPath(text: str) -> Expression:
 	expr = parseExpression(text, binding=True)
 	if "path" not in expr:
 		raise ValueError("A document path is required")
@@ -197,7 +197,7 @@ def readBindingJson(data: Any) -> Binding:
 		item = jsonObject(item, ("path", "reason"), ("doc",))
 		if item["reason"] not in ("ignore", "out-of-scope"):
 			raise ValueError("Invalid exclusion reason")
-		binding.exclusions.append(BindingExclusion(documentPath(jsonString(item["path"], lambda text: bool(text))), item["reason"], readDoc(item)))
+		binding.exclusions.append(BindingExclusion(parseDocumentPath(jsonString(item["path"], lambda text: bool(text))), item["reason"], readDoc(item)))
 	return binding
 
 
@@ -278,7 +278,7 @@ def parseBinding(source: Source) -> BindingDocument:
 				ann = bindingAnnotations(annotations, ("reason",))
 				if "reason" not in ann:
 					raise ValueError("An exclusion requires reason")
-				doc.exclusions.append(BindingExclusion(documentPath(body[2:]), ann["reason"], docText, line.loc))
+				doc.exclusions.append(BindingExclusion(parseDocumentPath(body[2:]), ann["reason"], docText, line.loc))
 			else:
 				parts = re.split(r"[ \t]+<-[ \t]+", body, maxsplit=1)
 				if len(parts) != 2:
@@ -286,7 +286,7 @@ def parseBinding(source: Source) -> BindingDocument:
 				ann = bindingAnnotations(annotations, ("id", "valid", "ctx", "deleted", "optional"))
 				if "id" not in ann:
 					raise ValueError("A binding scope requires id")
-				current = BindingScope(qualifyPath(parts[0], doc.ontology, doc.uses), documentPath(parts[1]), **ann, doc=docText, loc=line.loc)
+				current = BindingScope(qualifyPath(parts[0], doc.ontology, doc.uses), parseDocumentPath(parts[1]), **ann, doc=docText, loc=line.loc)
 				doc.scopes.append(current)
 		except ValueError as error:
 			diag.error("binding", str(error), line.loc)

@@ -9,67 +9,40 @@ from __future__ import annotations
 
 from collections import defaultdict
 from copy import deepcopy
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from decimal import Decimal, DecimalException, InvalidOperation
-from fractions import Fraction
+from decimal import Decimal, InvalidOperation
 from functools import cached_property
 from hashlib import sha256
-import inspect
 import json
 from math import isfinite
-import re
 
 from hexa.combinators import parallel, pipe, plan, validate
-from hexa.core import REGISTRY, member
 from hexa.runtime import run
-from hexa.shapes import Failure, SelectionRequest, codes, profile
-from ...conditions import conditionOutcome, conditionPaths, testValues
-from ...expressions import Expression
-from ...functions.runtime import arithmetic, numeric
-from ...mapping.model import Mapping, MappingLine, MappingScope
-from ...mapping.operations import acceptedTypes, correspondenceScopes, correspondenceTarget, namedCorrespondenceScope
-from ...observations.model import Observations, activeHandles, canonicalNumber, observationStatus, referenceHandles, timestampValue
+from hexa.shapes import Failure, SelectionRequest, profile
+from ...mapping.model import Mapping
+from ...mapping.operations import correspondenceScopes, correspondenceTarget
+from ...observations.model import Observations, activeHandles, observationStatus, referenceHandles
 from ...observations.operations import mergeObservationLogs, observationsFromJson, observationsToJson, reconcileObservations, sourceToken
 from ...observations.rooted import Evidence, Witness, conflicted, inContext, roleValidity
-from ...ontology.model import Decl, Model, ResolvedType, ViewInput, ViewLine, ViewPopulation, isSetValued, isSymmetric, unkeyed
-from ...ontology.rooted import Field, Hop, RootedView, fieldFor, memberMatches, viewFields, viewLinks
+from ...ontology.model import Model, ViewInput, unkeyed
+from ...ontology.rooted import Hop, RootedView
 from ...text import FormatError, isName, isPath
-from .catalogue import (
-	RANGE_OPERATORS, RANGE_TYPES, ListDirection, ListFilter, ListPage, ListRead, ListSearch, ListSort, Operation, OperationCatalogue, ViewRead, followedLinks,
-	planReadSteps, readLink, readSelection, sourceKey,
-)
+from .catalogue import ListPage, ListRead, Operation, OperationCatalogue, ViewRead, planReadSteps, readLink, readSelection
 from .changes import SourceChange
-from .compiler import SELF, MappingCompiler, isMulti
+from .compiler import MappingCompiler
+from .correspondence import FieldCorrespondence
+from .listing import ListQueries
 from .operations import HexaBindingOperator, HexaMappingOperator
+from .reach import ViewReach
 from .requests import checkListRequest, checkRequest, listRequestFor, requestFor, requestSource, requestTemplate
-from .vocabulary import DURATION_MONTHS, DURATION_SECONDS
+from .responses import checkDeclaration, checkedResponse, documentDict, documentFetch, readClassify, readCode, readDetail, readReason, responseValue
 
 # -----------------------------------------------------------------------------
 #
 # DEFINITIONS
 #
 # -----------------------------------------------------------------------------
-
-
-@dataclass(slots=True)
-class ViewDocument:
-	"""One fetched document, its provenance, and collections/keys the source establishes as empty."""
-
-	document: dict
-	source: str
-	emptyTypes: tuple[str, ...] = ()
-	emptyInputs: tuple[str, ...] = ()
-
-
-class ViewReadError(ValueError):
-	"""A source-specific read outcome to record in the report: the read fails with the code `ViewRead.<reason>`."""
-
-	reason = "UnreadableResponse"
-
-
-RE_REASON = re.compile(r"[A-Za-z][A-Za-z0-9]*")
-codes("ViewRead", "UnreadableResponse")
 
 
 @dataclass(slots=True)
@@ -89,146 +62,6 @@ class ReadOutcome:
 # -----------------------------------------------------------------------------
 
 
-def writesViewField(model: Model, scope: MappingScope, line: MappingLine, field: Field) -> bool:
-	"""Whether this mapping line writes the directed relation or member of a view field."""
-	if not field.relation:
-		return bool(line.target and model.isA(scope.target, field.owner) and memberMatches(line.target, field.member))
-	for relation, inverse in model.verbs(scope.target, line.verb) if line.verb else ():
-		if relation.path == field.relation:
-			role = relation.participants[int(inverse)].role
-			return model.isA(scope.target, field.owner if role == field.roles[0] else field.other)
-	return False
-
-
-def segmentNeeds(segment) -> set[tuple[str, str]]:
-	"""The source rows and members a read supplies for one path step: a lookup needs the rows it looks up and the compared
-	attributes of both types (spec-04 Lookups)."""
-	if segment.kind == "lookup":
-		lookup = segment.lookup
-		needs = {(lookup.type, "")} | {(lookup.type, unkeyed(line.attr)) for line in lookup.lines} | {(segment.owner, unkeyed(line.source)) for line in lookup.lines}
-		if lookup.min is not None:
-			needs.add((lookup.type, unkeyed(lookup.min)))
-		return needs
-	return {(segment.owner, unkeyed(segment.key))}
-
-
-def calledValueMap(maps: dict[str, Decl], expr: Expression | None) -> Decl | None:
-	"""The value map a single-argument expression calls, if any."""
-	return maps.get(expr["call"]) if expr is not None and "call" in expr and len(expr["args"]) == 1 else None
-
-
-def lineValues(reader, line) -> frozenset | None:
-	"""The values a mapping line can give, as a filter compares them: a literal's own, a value map's targets; None for any."""
-	expr = line.expr
-	if expr is None:
-		return None
-	for kind in ("text", "number", "boolean"):
-		if kind in expr:
-			return frozenset([expr[kind]])
-	if (decl := calledValueMap(reader.owner.calls.evaluator.maps, expr)) is not None:
-		return frozenset(item.toValue for item in decl.mapLines if item.toValue is not None)
-	return None
-
-
-def pathText(expr: dict | None) -> str | None:
-	"""The source attribute an expression reads unchanged, as a dotted path; None for any other expression."""
-	steps = expr.get("path") if isinstance(expr, dict) else None
-	return ".".join(steps) if steps and all(isinstance(step, str) for step in steps) else None
-
-
-def rangeReversal(source: ResolvedType, target: ResolvedType) -> dict | None:
-	"""A plain path's bound type and inverse factor, if the forward conversion preserves exact comparisons."""
-	kind = target.builtin
-	if kind not in RANGE_TYPES or source.builtin != kind:
-		return None
-	left, right = source.qualifiers, target.qualifiers
-	if any(left.get(name, "?") != right.get(name, "?") for name in ("cur", "period")):
-		return None
-	if kind == "Percent" and left.get("scale", "?") != right.get("scale", "?"):
-		a, b = left.get("scale"), right.get("scale")
-		if a not in ("1", "100") or b not in ("1", "100"):
-			return None
-		factor = Fraction(int(a), int(b))
-	elif kind == "Duration" and left.get("unit", "?") != right.get("unit", "?"):
-		a, b = left.get("unit"), right.get("unit")
-		units = next((table for table in (DURATION_SECONDS, DURATION_MONTHS) if a in table and b in table), None)
-		if units is None:
-			return None
-		factor = Fraction(units[b], units[a])
-	else:
-		factor = Fraction(1)
-	if factor == 1:
-		return {"type": kind}
-	numerator, denominator = str(factor.numerator), str(factor.denominator)
-	# NOTE: A non-terminating forward factor (e.g. months to years) can round a projected value across a bound.
-	try:
-		arithmetic("divide", [denominator, numerator], exact=True)
-	except ValueError:
-		return None
-	return {"type": kind, "factor": [numerator, denominator]}
-
-
-def reverseBound(value: object, bound: dict) -> str:
-	"""Check the observations encoding and convert the bound without rounding."""
-	kind = bound["type"]
-	if not isinstance(value, str):
-		raise ValueError("a bound is a string-encoded scalar")
-	if kind in ("Date", "DateTime"):
-		timestampValue(value)
-		if ("T" in value) != (kind == "DateTime"):
-			raise ValueError(f"expected a {kind}")
-		return value
-	value = canonicalNumber(value)
-	if kind == "Integer" and (number := numeric(value)) != number.to_integral_value():
-		raise ValueError("expected an integer")
-	if "factor" in bound:
-		numerator, denominator = bound["factor"]
-		return arithmetic("divide", [arithmetic("multiply", [value, numerator]), denominator], exact=True)
-	return value
-
-
-def readCode(reason: object):
-	"""The code of a read unavailable for `reason`: `ViewRead.<reason>`, or `ViewRead.UnreadableResponse`; declared on first use."""
-	name = "ViewRead." + (reason if isinstance(reason, str) and RE_REASON.fullmatch(reason) else "UnreadableResponse")
-	return REGISTRY[name] if name in REGISTRY else member(name)
-
-
-def readReason(error: BaseException) -> str:
-	"""How a report names a failed read: a `ViewReadError` or `ViewRead` code by its reason, another hexa code
-	(a failed request, say) by its qualified name, anything else as `UnreadableResponse`."""
-	if isinstance(error, ViewReadError):
-		return error.reason if isinstance(error.reason, str) and RE_REASON.fullmatch(error.reason) else "UnreadableResponse"
-	if not isinstance(error, Failure) or error.kind not in (Failure.Effect, Failure.Contract):
-		return "UnreadableResponse"
-	return str(error.code).removeprefix("ViewRead.")
-
-
-def readDetail(error: BaseException) -> dict:
-	"""The message of a failed read, as a report gives it to help resolve the failure: a hexa failure's host cause
-	(spelled as its journal records it), or the error itself; none when there is no message."""
-	cause = error.__cause__ if isinstance(error, Failure) else error
-	return {} if cause is None else {"detail": str(cause) or type(cause).__name__}
-
-
-def readClassify(error: BaseException) -> dict:
-	"""`FailureClassify` for reads: a `ViewReadError` fails with its reason's code, any other error as unreadable."""
-	return {"code": readCode(error.reason if isinstance(error, ViewReadError) else None), "transient": getattr(error, "transient", False) is True}
-
-
-def documentDict(document: ViewDocument) -> dict:
-	return {"document": document.document, "source": document.source, "emptyTypes": list(document.emptyTypes), "emptyInputs": list(document.emptyInputs)}
-
-
-def documentFetch(fetch):
-	"""The `DocumentFetch` operation over a host `fetch`; what it raises is classified by `readClassify`."""
-	async def DocumentFetch(step, value, context):
-		response = fetch(step, value)
-		if inspect.isawaitable(response):
-			response = await response
-		return documentDict(response)
-	return DocumentFetch
-
-
 def keyValue(value: object, builtin: str | None) -> object:
 	"""A claim value as a key value: canonical decimal text is a JSON number for numeric keys."""
 	if isinstance(value, str) and builtin in ("Integer", "Number"):
@@ -238,65 +71,6 @@ def keyValue(value: object, builtin: str | None) -> object:
 			return value
 		return int(number) if builtin == "Integer" or number == number.to_integral_value() else float(number)
 	return value
-
-
-def responseValue(data: object, path: str) -> object:
-	"""The value at a dotted path of a response, or None."""
-	for step in path.split("."):
-		data = data.get(step) if isinstance(data, dict) else None
-	return data
-
-
-def checkDeclaration(read):
-	"""Validate the response checks before exporting a catalogue."""
-	checks = read.checks
-	def path(value):
-		return isinstance(value, str) and all(value.split("."))
-	if read.request is None or not isinstance(checks, dict) or set(checks) - {"id", "deleted", "collections"}:
-		raise ValueError("expected response checks on a request")
-	if "id" in checks and isinstance(read, ListRead):
-		raise ValueError("a list query has no requested record id")
-	collections = checks.get("collections", {})
-	if not isinstance(collections, dict) or not all(map(path, collections)):
-		raise ValueError("collections must map response paths to checks")
-	for rule in collections.values():
-		if not isinstance(rule, dict) or set(rule) - {"deleted", "emptyInputs", "emptyTypes"}:
-			raise ValueError("invalid collection checks")
-		for key in ("emptyInputs", "emptyTypes"):
-			if key in rule and (not isinstance(rule[key], list) or not all(map(path, rule[key]))):
-				raise ValueError(f"{key} must list names")
-	if "id" in checks and not path(checks["id"]) or any("deleted" in rule and not path(rule["deleted"]) for rule in (checks, *collections.values())):
-		raise ValueError("id and deleted must name response paths")
-
-
-def checkedResponse(data, value, checks):
-	"""Apply declared checks to a private response copy before the host sees it."""
-	def deleted(record, rule):
-		flag = responseValue(record, rule["deleted"]) if "deleted" in rule else None
-		if not isinstance(record, dict) or flag is not None and not isinstance(flag, bool):
-			raise ViewReadError("Expected a record with an optional boolean deletion flag")
-		return flag
-
-	if "id" in checks:
-		actual = responseValue(data, checks["id"])
-		if isinstance(actual, bool) or actual != value:
-			error = ViewReadError("Response id does not match the requested key")
-			error.reason = "IdentityMismatch"
-			raise error
-	if deleted(data, checks):
-		error = ViewReadError("The requested record was deleted")
-		error.reason = "Deleted"
-		raise error
-	empty = {"emptyTypes": [], "emptyInputs": []}
-	for path, rule in checks.get("collections", {}).items():
-		rows = responseValue(data, path)
-		if not isinstance(rows, list):
-			raise ViewReadError(f"Expected a collection at {path}")
-		rows[:] = [row for row in rows if not deleted(row, rule)]
-		if not rows:
-			for key in empty:
-				empty[key].extend(rule.get(key, []))
-	return empty
 
 
 def readWaves(steps: list[str], providers: dict[str, list[str]]) -> dict[str, int]:
@@ -379,10 +153,6 @@ class HexaViewOperator:
 		compiler = MappingCompiler(self.source, self.target, mapping, mapper.referential, mapper.libraries, mapper.implementations, mapper.ontologies)
 		self.valueMaps = compiler.calls.evaluator.maps
 		self.scopes = compiler.compile()
-		# The mapping lines by what they write, and what each needs and gives (`fieldCandidates`), computed once.
-		self.linesByMember: dict | None = None
-		self.linesByRelation: dict | None = None
-		self.fieldLinesCache, self.lineFactsCache, self.lineReferenceCache, self.lineOriginsCache = {}, {}, {}, {}
 		self.binder = HexaBindingOperator(self.source, mode=mapper.mode, libraries=mapper.libraries, implementations=mapper.implementations, ontologies=mapper.ontologies)
 		self.writes = OperationCatalogue(self.binder, reads, writes or {})
 		self.footprints, self.programs = {}, {}
@@ -397,6 +167,7 @@ class HexaViewOperator:
 		keys = {k for r in reads.values() for k in (r.input, r.provides) if k} | {view.input for view in self.views.values()}
 		self.keyTypes = {k.key: k.resolve(self.sourceModel) for k in keys}
 		self.inputTargets = {k.key: {s.target for s in correspondenceScopes(self.sourceModel, mapping, k.path)} for k in keys}
+		self.correspondence = FieldCorrespondence(self.sourceModel, self.targetModel, mapping, self.scopes, reads, self.footprints, self.inputTargets, self.rowValues)
 		self.rootTargets = {}
 		for name, view in self.views.items():
 			root = view.populations[view.root].type
@@ -413,6 +184,7 @@ class HexaViewOperator:
 				self.steps[name] = planReadSteps(self.targetModel, view, self.reads, links)
 			except ValueError as error:
 				raise ValueError(f"{name}: {error}") from None
+		self.listing = ListQueries(self)
 		# Each list view's list read, and the query table compiled from it (DEC0038).
 		self.listQueries = {name: self.listQuery(name, view, step) for name, view in self.views.items() if view.many
 			for step in self.steps[name] if isinstance(self.reads[step], ListRead)}
@@ -420,749 +192,24 @@ class HexaViewOperator:
 	# -- List views ---------------------------------------------------------------
 
 	def listQuery(self, name: str, view: RootedView, step: str) -> dict:
-		"""Build the list view's query table: its filters and sorts and how they reach the list read (spec-09)."""
-		read = self.reads[step]
-		table = {"read": step, "filters": {}, "sorts": {}}
-		spellings = {key: spelling for spelling, key in view.defaults.items()}
-		page = {}
-		for parameter, item in read.parameters.items():
-			if isinstance(item, ListSort):
-				table["sort"] = parameter
-				if item.multiple:
-					table["multipleSort"] = True
-				if item.default is not None:
-					table["sortDefault"] = item.spellings[item.default]
-					if item.defaultDirection != "asc":
-						table["sortDefaultDirection"] = item.defaultDirection
-				if item.sourceFields:
-					table["sourceSorts"] = {attr: item.spellings[attr] for attr in item.sourceFields}
-			elif isinstance(item, ListDirection):
-				table["direction"] = parameter
-			elif isinstance(item, ListSearch):
-				table["search"] = parameter
-			elif isinstance(item, ListPage):
-				page[item.part] = parameter
-				if item.part == "number":
-					page["first"] = item.first
-				elif item.max is not None:
-					page["max"] = item.max
-		if page:
-			table["page"] = page
-		rootScopes = [scope for scope in correspondenceScopes(self.sourceModel, self.mapping, read.rows)
-			if scope.target == self.rootTargets[name] or self.targetModel.isA(self.rootTargets[name], scope.target)]
-		sources, matches, routes = {}, None, defaultdict(set)
-		filterOwners = {item.of or read.rows for item in read.parameters.values() if isinstance(item, ListFilter)}
-		for key, projection in view.selections.items():
-			field, population = projection.field, projection.population
-			root = population == view.root
-			if root and not field.other:
-				owner, scopes = read.rows, rootScopes
-			else:
-				if not filterOwners or projection.contextPopulation:
-					continue
-				if matches is None:
-					matches = self.correspondences(view, self.steps[name], sources)
-					for path in view.paths.values():
-						hops = [hop for hop in path if hop.test is None]
-						if hops:
-							hop = hops[-1]
-							for a, b, _ in sources.get(hop.key, ()):
-								routes[a if hop.reverse else b].add(tuple((h.field, h.reverse) for h in hops))
-				guarded = view.guardedLinks.get((population, field.relation, field.roles))
-				if any(hop.test is not None or not matches[hop.key] or matches[hop.key][0]["supplier"] != step
-					for hop in view.paths[guarded or population]):
-					continue
-				owners = {subject for subject, _, _ in sources.get(key, ())}
-				if not matches[key] or matches[key][0]["supplier"] != step or len(owners) != 1:
-					continue
-				owner, = owners
-				if owner not in filterOwners:
-					continue
-				# NOTE: Root predicates may follow `$` to another projection of this record, not a reference to another record.
-				if owner == read.rows and any(not all(same for _, _, same in sources[hop.key]) for hop in view.paths[population]):
-					continue
-				if owner != read.rows and len(routes[owner]) > 1:
-					continue
-				scopes = rootScopes if root else correspondenceScopes(self.sourceModel, self.mapping, owner)
-			groups = [[line for line in scope.lines if not line.candidate
-				and (line.verb == field.member and writesViewField(self.targetModel, scope, line, field) if field.relation
-					else line.target and unkeyed(line.target) == field.member and self.targetModel.isA(scope.target, field.owner))]
-				for scope in scopes]
-			groups = [group for group in groups if group]
-			if (not root or field.other) and len(groups) != 1:
-				continue
-			lines = [line for group in groups for line in group]
-			requires = {}
-			source, values = self.fieldSource(owner, lines)
-			if source is None and len(lines) == 1 and lines[0].when and not field.other:
-				source, values = self.fieldSource(owner, [replace(lines[0], when=None)])
-				requires = self.requiredFilters(read, owner, source, lines[0].when)
-				if not requires:
-					continue
-			if source is None or values == {}:
-				continue
-			spelling = spellings.get(key, key)
-			location = {"of": owner, "population": population} if not root else {}
-			filters = {}
-			for parameter, item in read.parameters.items():
-				if isinstance(item, ListFilter) and (item.of or read.rows) == owner and item.attr == source:
-					entry = {"parameter": parameter, **location, **({"requires": requires} if requires else {})}
-					if values is not None:
-						if item.operator not in ("eq", "in"):
-							continue
-						entry["values"] = values
-					elif field.other:
-						if item.operator not in ("eq", "in", "exists") or len(lines) != 1:
-							continue
-						attr = self.sourceModel.lookup(owner, source)
-						reference = self.sourceModel.resolveType(attr.type, attr.ann)
-						keyAttr = sourceKey(self.sourceModel, reference.path) if reference.kind in ("entity", "relation") else None
-						if keyAttr is None:
-							continue
-						entry["reference"] = {"path": reference.path, "attr": keyAttr}
-					elif item.operator in RANGE_OPERATORS:
-						if len(lines) != 1 or lines[0].qualifiers or projection.contextPopulation:
-							continue
-						sourceAttr = self.sourceModel.lookup(owner, source)
-						targetAttr = self.targetModel.lookup(field.owner, field.member)
-						if isMulti(self.targetModel, targetAttr):
-							continue
-						bound = rangeReversal(self.sourceModel.resolveType(sourceAttr.type, sourceAttr.ann),
-							self.targetModel.resolveType(targetAttr.type, targetAttr.ann))
-						if not bound:
-							continue
-						# NOTE: An endpoint comparing a date-time by day takes the day as the bound (DEC0045).
-						entry["bound"] = {"type": "Date"} if item.days else bound
-					filters[item.operator] = entry
-				elif not requires and root and not field.other and isinstance(item, ListSort) and source in item.spellings and values is None:
-					table["sorts"][spelling] = item.spellings[source]
-			if values is not None and any(isinstance(sources, list) for sources in values.values()):
-				# NOTE: A target value standing for several source values filters by the list read's `in`; without one,
-				# `eq` takes the values that stand for one (spec-09 "Key queries", DEC0039).
-				if "in" in filters:
-					filters["eq"] = filters["in"]
-				elif "eq" in filters:
-					singletons = {value: sources[0] for value, sources in values.items() if len(sources) == 1}
-					if singletons:
-						filters["eq"]["values"] = singletons
-					else:
-						del filters["eq"]
-			if filters:
-				table["filters"][spelling] = filters
-		return table
-
-	def requiredFilters(self, read: ListRead, owner: str, source: str | None, condition: dict) -> dict:
-		"""Translate a conjunction of tests on other attributes to source filters, or refuse the whole line."""
-		if not source or "." in source:
-			return {}
-		slot = self.sourceModel.lookup(owner, source)
-		if slot is None or isMulti(self.sourceModel, slot):
-			return {}
-		required = {}
-		for test in condition.get("all", [condition]):
-			attr, values = pathText(test), testValues(test)
-			if not attr or "." in attr or attr == source or not values:
-				return {}
-			slot = self.sourceModel.lookup(owner, attr)
-			if slot is None or isMulti(self.sourceModel, slot):
-				return {}
-			kind = self.sourceModel.resolveType(slot.type, slot.ann)
-			if kind.kind != "vocab" and kind.builtin != "Text":
-				return {}
-			options = {item.operator: key for key, item in read.parameters.items()
-				if isinstance(item, ListFilter) and (item.of or read.rows) == owner and item.attr == attr}
-			if len(values) == 1 and "eq" in options:
-				key, value = options["eq"], values[0]
-			elif "in" in options:
-				key, value = options["in"], values
-			else:
-				return {}
-			if key in required:
-				return {}
-			required[key] = value
-		return required
-
-	def fieldSource(self, owner: str, lines: list[MappingLine]) -> tuple[str | None, dict | None]:
-		"""The source attribute a field's mapping lines read, and, unless one line passes its value unchanged, each target
-		value's source value or values; none if the attribute alone does not give the target value (spec-09 "Key queries")."""
-		literals = [line for line in lines if isinstance(line.expr, dict) and isinstance(line.expr.get("text"), str)]
-		readers = [line for line in lines if line not in literals]
-		if len(readers) > 1:
-			return None, None
-		reader = readers[0] if readers else None
-		expr = reader.expr if reader is not None else None
-		decl = calledValueMap(self.valueMaps, expr)
-		if reader is not None and reader.when is None and not literals and decl is None:
-			return pathText(expr), None
-		# NOTE: Repeated lines test one path, sharing no value, at most one without `when` (spec-04 Mappings): when that
-		# path is the attribute the field's line reads, or the literal lines alone test, its value alone gives the field's.
-		read = expr["args"][0] if decl is not None else expr
-		path = read.get("path") if isinstance(read, dict) else next((line.when.get("path") for line in literals if line.when), None)
-		source = pathText({"path": path}) if isinstance(path, list) else None
-		if source is None:
-			return None, None
-		listed = {id(line): testValues(line.when) if line.when.get("path") == path else [] for line in lines if line.when is not None}
-		if not all(listed.values()):
-			return None, None
-		if decl is not None:
-			if isSetValued(decl):
-				return None, None
-			forward = {item.fromValue: item.toValue for item in decl.mapLines}
-			domain = list(forward)
-		else:
-			# NOTE: A value passing unchanged, or given by a default literal, is one of the attribute's closed vocabulary.
-			forward, domain = None, self.sourceVocabulary(owner, source)
-			if domain is None and (reader is not None or any(line.when is None for line in literals)):
-				return None, None
-		gives = lambda line, value: line.expr["text"] if line in literals else forward.get(value) if forward is not None else value
-		default = next((line for line in lines if line.when is None), None)
-		values: dict[str, list[str]] = {}
-		for value in dict.fromkeys([*(domain or []), *(item for items in listed.values() for item in items)]):
-			line = next((line for line in lines if line.when is not None and value in listed[id(line)]), default)
-			target = gives(line, value) if line is not None else None
-			if target is not None:
-				values.setdefault(target, []).append(value)
-		if all(len(sources) == 1 for sources in values.values()):
-			return source, {target: sources[0] for target, sources in values.items()}
-		return source, values
-
-	def sourceVocabulary(self, owner: str, source: str) -> list[str] | None:
-		"""The values of the closed vocabulary attribute `source` on its source type `owner`, if any."""
-		attr = self.sourceModel.lookupAttributePath(owner, source)
-		resolved = self.sourceModel.resolveType(attr.type, attr.ann) if attr is not None else None
-		return list(resolved.values or []) if resolved is not None and resolved.kind == "vocab" and not resolved.open else None
+		"""The list view's query table; a session's adds the fields its store holds."""
+		return self.listing.table(name, view, step)
 
 	def compileQuery(self, view: str, query: object) -> dict:
 		"""A list view's query as its list read's parameters, with the page it asks for (spec-09 "Key queries")."""
-		rooted, table = self.views[view], self.listQueries.get(view)
-		if table is None:
-			raise ValueError(f"{view}: no list read of {rooted.input.path}")
-		if not isinstance(query, dict) or set(query) - {"filter", "search", "sort", "page"}:
-			raise ValueError(f"{view}: a query is {{filter?, search?, sort?, page?}}")
-		parameters, stored, modes, empty = {}, [], set(), False
-		search = query.get("search")
-		if search is not None and not isinstance(search, str):
-			raise ValueError(f"{view}: a search is text")
-		if search:
-			if "search" not in table:
-				raise ValueError(f"Session.Unsearchable: {view}'s list read takes no search")
-			parameters[table["search"]] = search
-		filter = query.get("filter")
-		predicates = [] if filter is None else filter["and"] if isinstance(filter, dict) and set(filter) == {"and"} else [filter]
-		if not isinstance(predicates, list):
-			raise ValueError(f"{view}: and lists predicates")
-		requirements = []
-		for predicate in predicates:
-			if isinstance(predicate, dict) and set(predicate) == {"not"}:
-				# NOTE: A store-held predicate under `not` excludes the keys an index finds (spec-09 "Key queries").
-				stored.append(self.storePredicate(view, table, predicate["not"]))
-				modes.add("exclude")
-				continue
-			field = predicate.get("field") if isinstance(predicate, dict) else None
-			if isinstance(field, str) and field in table.get("stores", {}):
-				stored.append(self.storePredicate(view, table, predicate))
-				modes.add("include")
-				continue
-			operators = [key for key in predicate if key != "field"] if isinstance(predicate, dict) else []
-			if len(operators) != 1 or not isinstance(field, str):
-				raise ValueError(f"{view}: a predicate names a field and one operator")
-			operator, value = operators[0], predicate[operators[0]]
-			entry = table["filters"].get(field, {}).get(operator)
-			if entry is None:
-				raise ValueError(f"Session.Unfilterable: {view} cannot filter {field} by {operator}")
-			requirements.extend(entry.get("requires", {}).items())
-			parameter = entry["parameter"]
-			if "bound" in entry:
-				try:
-					value = reverseBound(value, entry["bound"])
-				except (ValueError, DecimalException) as error:
-					raise ValueError(f"Session.Unfilterable: {field}: {error}") from None
-			elif "reference" in entry:
-				value = self.referenceFilter(field, operator, value, entry["reference"])
-				if value is None or value == []:
-					empty = True
-			elif "values" in entry:
-				items = value if operator == "in" else [value]
-				if not isinstance(items, list) or any(not isinstance(item, str) or item not in entry["values"] for item in items):
-					raise ValueError(f"Session.Unfilterable: {field} has no source value for {value!r}")
-				# NOTE: A target value may stand for several source values, which the list read's `in` takes (DEC0039).
-				listed = operator == "in" or any(isinstance(entry["values"][item], list) for item in items)
-				sources = [source for item in items for source in (entry["values"][item] if isinstance(entry["values"][item], list) else [entry["values"][item]])]
-				value = list(dict.fromkeys(sources)) if listed else sources[0]
-			if parameter not in parameters:
-				parameters[parameter] = value
-			elif "bound" in entry:
-				key = timestampValue if entry["bound"]["type"] in ("Date", "DateTime") else Decimal
-				tighter = max if operator in ("gt", "gte") else min
-				parameters[parameter] = tighter(parameters[parameter], value, key=key)
-			elif operator == "contains" and parameters[parameter] != value:
-				raise ValueError(f"Session.Unfilterable: {field} needs two substring filters")
-			else:
-				requirements.append((parameter, value))
-		for key, required in requirements:
-			actual = parameters.get(key, required)
-			if isinstance(required, list):
-				if not isinstance(actual, list):
-					raise ValueError(f"Session.Unfilterable: {key} expects a list")
-				parameters[key] = [v for v in actual if v in required]
-				empty |= not parameters[key]
-			elif actual != required:
-				empty = True
-			else:
-				parameters[key] = required
-		sort = query.get("sort", [])
-		multiple = table.get("multipleSort", False)
-		if not isinstance(sort, list) or not multiple and len(sort) > 1:
-			raise ValueError(f"Session.Unsortable: {view} sorts by one field")
-		orders = []
-		if not sort and "sortDefault" in table:
-			orders.append((table["sortDefault"], table.get("sortDefaultDirection", "asc")))
-		for item in sort:
-			if not isinstance(item, dict) or ("field" in item) == ("source" in item):
-				raise ValueError(f"Session.Unsortable: {view} cannot sort by {item!r}")
-			names = table.get("sourceSorts", {}) if "source" in item else table["sorts"]
-			attr = item.get("source", item.get("field"))
-			spelling = names.get(attr) if isinstance(attr, str) else None
-			direction = item.get("direction", "asc")
-			if spelling is None or direction not in ("asc", "desc") or direction == "desc" and "direction" not in table:
-				raise ValueError(f"Session.Unsortable: {view} cannot sort by {item!r}")
-			orders.append((spelling, direction))
-		if orders:
-			parameters[table["sort"]] = [name for name, _ in orders] if multiple else orders[0][0]
-			if "direction" in table:
-				directions = self.reads[table["read"]].parameters[table["direction"]]
-				values = [getattr(directions, direction) for _, direction in orders]
-				parameters[table["direction"]] = values if multiple else values[0]
-		page = query.get("page") or {}
-		# NOTE: A page is no larger than the view's limit hint nor than the system's list answers (spec-09 "List reads").
-		limit = rooted.max or 100
-		limit = min(limit, table.get("page", {}).get("max", limit))
-		size, number = page.get("size", rooted.page or limit), page.get("number", 1)
-		if type(size) is not int or type(number) is not int or size < 1 or number < 1:
-			raise ValueError(f"{view}: a page has a number from 1 and a positive size")
-		if size > limit:
-			raise ValueError(f"Session.PageTooLarge: {view} reads at most {limit} rows a page")
-		if "number" in table.get("page", {}):
-			parameters[table["page"]["number"]] = number - 1 + table["page"]["first"]
-		if "size" in table.get("page", {}):
-			parameters[table["page"]["size"]] = size
-		compiled = {"parameters": parameters, "page": {"number": number, "size": size}, **({"empty": True} if empty else {})}
-		if stored:
-			indexes = {index for index, _ in stored}
-			keys = table.get("keys", {}).get(next(iter(modes))) if len(modes) == 1 else None
-			if len(indexes) > 1 or keys is None:
-				raise ValueError(f"Session.Unfilterable: {view} filters its store-held fields with one index, all included or all excluded")
-			filters = [item for _, item in stored]
-			compiled["keys"] = {"index": next(iter(indexes)), "filter": filters[0] if len(filters) == 1 else {"and": filters},
-				"mode": next(iter(modes)), **keys}
-		return compiled
+		return self.listing.compile(view, query)
 
-	def referenceFilter(self, field: str, operator: str, value: object, reference: dict) -> object:
-		"""Reverse reference values to source keys. `None` or `[]` means the predicate can match no row."""
-		if operator == "exists" and value is True:
-			return True
-		items = value if operator == "in" else [value]
-		if operator == "exists" or not isinstance(items, list) or any(
-			not isinstance(item, dict) or set(item) != {"ref"} or not isinstance(item["ref"], str) or not isName(item["ref"]) for item in items):
-			raise ValueError(f"Session.Unfilterable: {field} needs a reference, references for in, or exists: true")
-		input = ViewInput("reference", reference["path"], reference["attr"])
-		reverse = getattr(self.access, "rootValue", None)
-		if items and not callable(reverse):
-			raise ValueError(f"Session.Unfilterable: {field} needs the host's rootValue")
-		keys = list(dict.fromkeys(key for item in items if (key := reverse(input, item["ref"])) is not None))
-		return keys if operator == "in" else next(iter(keys), None)
+	# -- View reach ---------------------------------------------------------------
 
-	@staticmethod
-	def storePredicate(view: str, table: dict, predicate: object) -> tuple[str, dict]:
-		"""A predicate on a store-held field as its index's filter: `eq`, `in`, or `exists` (spec-08 "Indexes")."""
-		entry = table.get("stores", {}).get(predicate.get("field")) if isinstance(predicate, dict) else None
-		operators = [key for key in predicate if key != "field"] if isinstance(predicate, dict) else []
-		if entry is None or len(operators) != 1 or operators[0] not in ("eq", "in", "exists") or operators[0] == "exists" and predicate["exists"] is not True:
-			raise ValueError(f"Session.Unfilterable: {view} cannot filter {predicate!r} through an index")
-		operator = operators[0]
-		return entry["index"], {"exists": entry["column"]} if operator == "exists" else {operator: [entry["column"], predicate[operator]]}
+	def reach(self, input: ViewInput, depth: int = 4) -> dict:
+		"""What views seeded by `input` can retrieve, before any is written (`onto.view-reach/1`, spec-06 View reach)."""
+		return ViewReach(self).reach(input, depth)
+
+	# -- Retrieval ----------------------------------------------------------------
 
 	@cached_property
 	def mapProgram(self):
 		return self.mapper.compile(self.mapping)
-
-	def refutes(self, step: str, conditions: tuple) -> bool:
-		"""Whether the rows a read selects fail one of a mapping line's `(reader, condition)` conditions."""
-		fixed = self.rowValues.get(step)
-		if not fixed:
-			return False
-		for reader, condition in conditions:
-			def known(steps: list, reader=reader) -> frozenset[str] | None:
-				segments = [] if steps == SELF else reader.segments(steps)
-				last = segments[-1] if segments else None
-				if last is None or not last.owner:
-					return None
-				return next((values for (kind, member), values in fixed.items()
-					if member == last.key and self.sourceModel.isA(last.owner, kind)), None)
-			if conditionOutcome(condition, known) is False:
-				return True
-		return False
-
-	# -- Mapping lines by the fields they write ----------------------------------------
-
-	def linesIndexed(self) -> None:
-		"""Index the mapping lines once by what they write: each member path and its dotted prefixes (as `memberMatches`
-		reads a line's target), and each relation a line's verb resolves to, with its direction."""
-		if self.linesByMember is not None:
-			return
-		self.linesByMember, self.linesByRelation = defaultdict(list), defaultdict(list)
-		for s, reader in enumerate(self.scopes):
-			scope = reader.scope
-			for l, line in enumerate(scope.lines):
-				if line.candidate:
-					continue
-				if line.target:
-					parts = unkeyed(line.target).split(".")
-					for end in range(1, len(parts) + 1):
-						self.linesByMember[".".join(parts[:end])].append((s, l))
-				if line.verb:
-					# NOTE: `writesViewField` reads the first of a line's resolved relations with a field's path.
-					for relation, inverse in dict((r.path, (r, i)) for r, i in reversed(self.targetModel.verbs(scope.target, line.verb))).values():
-						self.linesByRelation[relation.path].append((s, l, relation, inverse))
-
-	def fieldLines(self, field: Field) -> list[tuple[int, int]]:
-		"""The mapping lines that write `field` (`writesViewField`), as `(scope, line)` positions in mapping order."""
-		found = self.fieldLinesCache.get(field)
-		if found is None:
-			self.linesIndexed()
-			if not field.relation:
-				found = [(s, l) for s, l in self.linesByMember.get(field.member, ())
-					if self.targetModel.isA(self.scopes[s].scope.target, field.owner)]
-			else:
-				found = [(s, l) for s, l, relation, inverse in self.linesByRelation.get(field.relation, ())
-					if self.targetModel.isA(self.scopes[s].scope.target, field.owner if relation.participants[int(inverse)].role == field.roles[0] else field.other)]
-			found = self.fieldLinesCache[field] = sorted(found)
-		return found
-
-	def lineFacts(self, s: int, l: int) -> tuple:
-		"""What a mapping line needs and gives, whatever field it writes: its subject row type, its conditions, the source
-		rows and members it requires, whether it maps its row itself, and the values it can give."""
-		key = (s, l)
-		facts = self.lineFactsCache.get(key)
-		if facts is None:
-			reader = self.scopes[s]
-			scope, line = reader.scope, reader.scope.lines[l]
-			guards = [scope.into, scope.present, scope.ctx, scope.valid]
-			# An update scope supplies claims on the referenced instance, not on the update row itself.
-			subjectType = reader.exprType(scope.into).path if scope.into else scope.source
-			conditions = tuple((reader, condition) for condition in (scope.when, line.when) if condition)
-			paths = [path for expr in [*guards, line.expr, *line.qualifiers.values()] for path in reader.paths(expr)]
-			paths += [path for _, condition in conditions for path in conditionPaths(condition) if path != SELF]
-			required = frozenset({(scope.source, "")} | {need for path in paths for part in reader.segments(path) for need in segmentNeeds(part)})
-			facts = self.lineFactsCache[key] = (subjectType, conditions, required, not scope.into and line.expr == {"path": SELF}, lineValues(reader, line))
-		return facts
-
-	def lineReference(self, s: int, l: int) -> tuple[str | None, str | None]:
-		"""A reference line's source row type behind the referenced instance, and the target type it translates to."""
-		key = (s, l)
-		if key not in self.lineReferenceCache:
-			reader = self.scopes[s]
-			scope, line = reader.scope, reader.scope.lines[l]
-			kind = reader.exprType(line.expr)
-			objectType = kind.path if kind and kind.kind in ("entity", "relation") else None
-			dest = line.asType
-			if self.mapping.isTargetType(objectType):
-				dest, objectType = objectType, None  # No source row stands behind an already-target reference.
-			elif not dest and objectType:
-				attr = self.targetModel.lookup(scope.target, line.target) if line.target else None
-				accepted = acceptedTypes(self.targetModel, scope.target, line.target or line.verb, attr)
-				# `{name=N}`: the target type of the scope it names, where several fit the receiver
-				dest = (namedCorrespondenceScope(reader.source, self.targetModel, self.mapping, objectType, line.name, accepted).target if line.name
-					else correspondenceTarget(reader.source, self.targetModel, self.mapping, objectType, accepted))
-			self.lineReferenceCache[key] = (objectType, dest)
-		return self.lineReferenceCache[key]
-
-	def lineOrigins(self, s: int) -> list[MappingScope]:
-		"""The scopes giving the handle a scope's claims are on: its own, or for an update scope, those of the instance it
-		updates, which named scopes can mint separately."""
-		if s not in self.lineOriginsCache:
-			reader = self.scopes[s]
-			scope = reader.scope
-			self.lineOriginsCache[s] = [scope] if not scope.into else [origin for origin in
-				correspondenceScopes(self.sourceModel, self.mapping, reader.exprType(scope.into).path) if origin.target == scope.target]
-		return self.lineOriginsCache[s]
-
-	def fieldCandidates(self, fields: set[Field]) -> tuple[dict, dict]:
-		"""Per field, the candidate rows of each mapping line writing it, `(a, b, required, conditions, same)`, and each
-		line's subject row type with the values it can give (None: any), for population filters."""
-		# A link whose relation has a context can also be written by both roles of the same mapped association.
-		roleFields = {f: tuple(fieldFor(self.targetModel, f.association[0], role) for role in f.association[1:])
-			for f in fields if f.association and f.association[1] != f.association[2]}
-		associationFields = {role for pair in roleFields.values() for role in pair}
-		written = fields | associationFields
-		lines = {f: self.fieldLines(f) for f in written}
-		# NOTE: A line one of the fields written with a reference matches gives every field it writes only the instances its
-		# reference translates to: a value field it also writes takes none of its rows.
-		referencing = {position for f in written if f.other for position in lines[f]}
-		inputs, produces = defaultdict(list), defaultdict(list)
-		# Named scopes can mint separate association handles even when their source and target types match.
-		rolesWritten = defaultdict(lambda: defaultdict(list))
-		writers = defaultdict(list)
-		for f in written:
-			for position in lines[f]:
-				writers[position].append(f)
-		for s, l in sorted(writers):
-			line = self.scopes[s].scope.lines[l]
-			subjectType, conditions, required, same, values = self.lineFacts(s, l)
-			objectType, dest = self.lineReference(s, l) if (s, l) in referencing else (None, None)
-			for f in writers[s, l]:
-				if (s, l) in referencing and not (dest and self.targetModel.isA(dest, f.owner if line.verb and line.verb != f.member else f.other)):
-					continue
-				a, b = (objectType, subjectType) if line.verb and line.verb != f.member else (subjectType, objectType)
-				if f in fields:
-					inputs[f].append((a, b, required, conditions, same))
-					produces[f].append((subjectType, values))
-				if f in associationFields:
-					for origin in self.lineOrigins(s):
-						rolesWritten[id(origin)][f].append((objectType, dest, required | {(origin.source, "")}, conditions))
-		for f, (owner, other) in roleFields.items():
-			directions = [(owner, other)]
-			if isSymmetric(self.targetModel.get(f.relation)):
-				directions.append((other, owner))
-			for roles in rolesWritten.values():
-				for start, end in directions:
-					inputs[f].extend((a, b, ra | rb, ca + cb, False)
-						for a, ta, ra, ca in roles.get(start, ()) if self.targetModel.isA(ta, f.owner)
-						for b, tb, rb, cb in roles.get(end, ()) if self.targetModel.isA(tb, f.other))
-		return inputs, produces
-
-	def correspondences(self, view: RootedView, steps: dict, sources: dict | None = None, rows: dict | None = None) -> dict:
-		"""Find each field's supplying read and, when requested, its source row types and same-record links (`sources`),
-		and each population's source row types and the read of its rows (`rows`)."""
-		fields = {projection.field for projection in view.selections.values()} | {h.field for path in view.paths.values() for h in path}
-		inputs, produces = self.fieldCandidates(fields)
-
-		matches = {}
-		def admitted(step, candidates):
-			return ((a, b, same) for a, b, deps, conditions, same in candidates
-				if deps <= self.footprints[step] and not self.refutes(step, conditions))
-
-		def keyedBy(step: str, type: str) -> bool:
-			"""Whether a read's input corresponds to instances of `type`: the read of a group for a group's rows."""
-			return any(self.targetModel.isA(target, type) or self.targetModel.isA(type, target) for target in self.inputTargets[self.reads[step].key])
-
-		# Backward hops read rows filed under their parent; forward hops name the rows through their incoming link.
-		rowTypes = {view.root: set(self.sourceModel.lineage(view.input.path))}
-		rowReads, linkReads = {}, {}
-
-		def register(key, candidates, alias, *, reverse=False):
-			"""Choose the first eligible supplier, using the population's row origin before step order."""
-			kind = view.populations[alias].type
-			rowRead = rowReads.get(alias)
-
-			def priority(step):
-				if reverse:
-					return 0 if keyedBy(step, kind) else 1
-				if rowRead is not None:
-					return 0 if self.reads[step].key == self.reads[rowRead].key else 1
-				if alias in linkReads:
-					if step == linkReads[alias]:
-						return 0
-					return 1 if keyedBy(step, kind) else 2
-				return 0
-
-			order = sorted(steps, key=priority)
-			supplier = next((s for s in order if any(admitted(s, candidates))), None)
-			matches[key] = [{"resolved": True, "supplier": supplier}] if candidates else []
-			if sources is not None and supplier is not None:
-				sources[key] = set(admitted(supplier, candidates))
-			return supplier
-
-		# A population's filters narrow its rows to the types a line can give the tested value (`passing`), before the read
-		# of its link is chosen: rows that cannot pass the filter do not decide which read gives the population its rows.
-		for alias, path in view.paths.items():
-			filters = [h for h in path if h.population == alias and h.test is not None]
-			for hop in (h for h in path if h.population == alias):
-				candidates = inputs[hop.field]
-				if hop.test is None:
-					candidates = [c for c in candidates if c[int(hop.reverse)] in rowTypes[hop.parent]]
-					passing = self.passing({c[int(not hop.reverse)] for c in candidates}, filters, produces)
-					candidates = [c for c in candidates if c[int(not hop.reverse)] in passing]
-					rowTypes[alias] = passing
-					supplier = register(hop.key, candidates, hop.parent, reverse=hop.reverse)
-					(rowReads if hop.reverse else linkReads)[alias] = supplier
-				else:
-					candidates = [c for c in candidates if c[0] in rowTypes[alias] and (
-						not hop.ancestor or c[1] in rowTypes[hop.ancestor])]
-					register(hop.key, candidates, alias)
-		for key, projection in view.selections.items():
-			alias = projection.population
-			register(key, [c for c in inputs[projection.field] if c[0] in rowTypes[alias]], alias)
-		if rows is not None:
-			rows.update(types=rowTypes, reads=rowReads, links=linkReads)
-		return matches
-
-	def passing(self, types: set, filters: list, produces: dict) -> set:
-		"""The row types some line of which can give each value filter's tested value (spec-06 Rooted retrieval).
-
-		A filter tests a value exactly, and missing evidence cannot satisfy it: a type no line writes the member for, or
-		whose lines give only other values, cannot pass. Ancestor tests are not values."""
-		for hop in filters:
-			if hop.ancestor or not isinstance(hop.test, (str, bool)):
-				continue
-			lines = produces.get(hop.field, ())
-			types = {t for t in types if t is None or any((t == a or self.sourceModel.isA(t, a)) and (values is None or hop.test in values)
-				for a, values in lines)}
-		return types
-
-	# -- View reach ---------------------------------------------------------------
-
-	def reachRoots(self, input: ViewInput) -> list[str]:
-		"""The target types a source key corresponds to: each target of its scope lines that `correspondenceTarget`
-		resolves for it."""
-		roots = []
-		for target in sorted({scope.target for scope in correspondenceScopes(self.sourceModel, self.mapping, input.path)}):
-			try:
-				resolved = correspondenceTarget(self.sourceModel, self.targetModel, self.mapping, input.path, [target])
-			except ValueError:
-				continue
-			if resolved and self.targetModel.isA(resolved, target):
-				roots.append(target)
-		return roots
-
-	def reachPlan(self, input: ViewInput, populations: list[ViewPopulation], projections: list[ViewLine]) -> tuple | None:
-		"""Plan a path view in memory: its resolved view, each obligation's supplier, and each population's source row types
-		and row origin; None when the operator would reject the view."""
-		decl = Decl("view", f"{self.target.namespace}/Reach", viewInput=input, viewPopulations=populations,
-			viewLines=projections)
-		try:
-			view = RootedView(self.targetModel, decl)
-			steps = planReadSteps(self.targetModel, view, self.reads, self.links)
-		except ValueError:
-			return None
-		rows = {}
-		matches = self.correspondences(view, steps, rows=rows)
-		return view, {key: entries[0]["supplier"] if entries else None for key, entries in matches.items()}, rows
-
-	def reach(self, input: ViewInput, depth: int = 4) -> dict:
-		"""What views seeded by `input` can retrieve, before any is written (`onto.view-reach/1`, spec-06 View reach): the
-		links and fields that path views, one chain of links from a root, are supplied by their plans."""
-		input.resolve(self.sourceModel)
-		if input.many and not any(isinstance(read, ListRead) and read.key == input.key for read in self.reads.values()):
-			raise ValueError(f"no list read of {input.path}")
-		model, short = self.targetModel, lambda path: path.removeprefix(self.target.namespace + "/")
-		order = {name: index for index, name in enumerate(self.reads)}
-		roots = self.reachRoots(input)
-		memberCache, linkCache = {}, {}
-
-		def fieldsOf(kind: str) -> list[str]:
-			if kind not in memberCache:
-				memberCache[kind] = viewFields(model, kind)
-			return memberCache[kind]
-
-		def linksFrom(kind: str) -> list[tuple[str, str, str]]:
-			if kind not in linkCache:
-				linkCache[kind] = viewLinks(model, kind)
-			return linkCache[kind]
-
-		viaRelations = {link.relation for link in self.links.values()}
-		viaRoles = {item for link in self.links.values() if link.association for item in (link.association,
-			(link.association[0], link.association[2], link.association[1]))}
-		viaAssociations = {association for association, _, _ in viaRoles}
-		links, fields = {}, {}
-
-		def note(table: dict, key, supplier: str) -> None:
-			suppliers = table.setdefault(key, [])
-			if supplier not in suppliers:
-				suppliers.append(supplier)
-				suppliers.sort(key=order.__getitem__)
-
-		def projections(alias: str, kind: str, every: bool) -> list[ViewLine]:
-			members = fieldsOf(kind)
-			return [ViewLine(alias, member=member) for member in (members if every else members[:1])]
-
-		def follows(chain: list[ViewPopulation], candidates: list[tuple], every: bool) -> list[tuple]:
-			"""Plan the candidate links from a path's last population together, each projecting one field or all; a group
-			the operator rejects is split, and a candidate rejected alone is dropped. Gives `(candidate, plan, alias)`."""
-			last = chain[-1]
-			children = [ViewPopulation(f"c{j}", kind, last.name, member, direction == "<-") for j, (direction, member, kind) in enumerate(candidates)]
-			lines = [line for child in children for line in projections(child.name, child.type, every)]
-			if not lines:
-				# A link itself can be the required default projection, even for a backwards traversal.
-				child = children[0]
-				subject, other = (child, last) if child.reverse else (last, child)
-				field = fieldFor(model, subject.type, child.via, endpoint=other.type)
-				lines = [ViewLine(subject.name, member=field.member, target=field.other if field.relation else None)]
-			planned = self.reachPlan(input, [*chain, *children], lines)
-			if planned is not None:
-				return [(candidate, planned, f"c{j}") for j, candidate in enumerate(candidates)]
-			if len(candidates) == 1:
-				return []
-			half = len(candidates) // 2
-			return follows(chain, candidates[:half], every) + follows(chain, candidates[half:], every)
-
-		def discovers(owner: str, candidate: tuple) -> bool:
-			"""Whether following a link can change the reads a view may take: a link a read discovers keys along, or a role
-			of an association such a link goes through."""
-			direction, member, kind = candidate
-			subject, other = (kind, owner) if direction == "<-" else (owner, kind)
-			field = fieldFor(model, subject, member, endpoint=other)
-			return field.relation in viaRelations or field.owner in viaAssociations
-
-		def state(view: RootedView, rows: dict, alias: str) -> tuple:
-			"""What a population reaches depends on its type, its source row types and origin, and the discovery links
-			followed to it."""
-			relations, roles = followedLinks(view.paths[alias])
-			return (view.populations[alias].type, frozenset(rows["types"][alias]), rows["reads"].get(alias), rows["links"].get(alias),
-				frozenset(relations & viaRelations), frozenset(roles & viaRoles))
-
-		frontier, seen = [], set()
-		for root in roots:
-			chain = [ViewPopulation("p0", root)]
-			lines = projections("p0", root, True)
-			if not lines:
-				# Nothing to project at depth zero, but the root can still seed a path.
-				fields.setdefault(short(root), {})
-				frontier.append(chain)
-				continue
-			planned = self.reachPlan(input, chain, lines)
-			if planned is None:
-				continue
-			view, suppliers, rows = planned
-			fields.setdefault(short(root), {})
-			for member in fieldsOf(root):
-				if supplier := suppliers.get(f"p0.{member}"):
-					note(fields[short(root)], member, supplier)
-			if (key := state(view, rows, "p0")) not in seen:
-				seen.add(key)
-				frontier.append(chain)
-		for _ in range(depth):
-			following = []
-			for chain in frontier:
-				last = chain[-1]
-				candidates = linksFrom(last.type)
-				grouped = [candidate for candidate in candidates if not discovers(last.type, candidate)]
-				# NOTE: Only a discovery link changes the reads a view may take: the other links of a population cannot
-				# change each other's plans, and are planned together; the former each alone.
-				screened = (follows(chain, grouped, False) if grouped else []) + [found for candidate in candidates
-					if candidate not in grouped for found in follows(chain, [candidate], False)]
-				supplied = [candidate for candidate, (_, suppliers, _), alias in screened if suppliers.get(alias)]
-				planned = (follows(chain, [c for c in supplied if c in grouped], True) if any(c in grouped for c in supplied) else []) + \
-					[found for candidate in supplied if candidate not in grouped for found in follows(chain, [candidate], True)]
-				for (direction, member, kind), (view, suppliers, rows), alias in planned:
-					if not (supplier := suppliers.get(alias)):
-						continue
-					note(links, (short(last.type), f"{direction} {member}", short(kind)), supplier)
-					table = fields.setdefault(short(kind), {})
-					for field in fieldsOf(kind):
-						if found := suppliers.get(f"{alias}.{field}"):
-							note(table, field, found)
-					if (key := state(view, rows, alias)) not in seen:
-						seen.add(key)
-						following.append([*chain, ViewPopulation(f"p{len(chain)}", kind, last.name, member, direction == "<-")])
-			frontier = following
-			if not frontier:
-				break
-		return {"format": "onto.view-reach/1",
-			"input": {"name": input.name, "path": input.path, "attr": input.attr, **({"many": True} if input.many else {})},
-			"roots": [short(root) for root in roots],
-			"links": [{"from": a, "link": link, "to": b, "suppliers": suppliers} for (a, link, b), suppliers in sorted(links.items())],
-			"fields": {kind: dict(sorted(members.items())) for kind, members in sorted(fields.items())}}
 
 	def checkValue(self, param: ViewInput, value) -> None:
 		"""Check the concrete JSON argument against its declared source key before using it for a read."""
@@ -1201,7 +248,7 @@ class HexaViewOperator:
 			handle = self.access.rootHandle(param, value, self.rootTargets[view])
 		wanted = rooted.select(fields)
 		steps = self.steps[view]
-		matches = self.correspondences(rooted, steps)
+		matches = self.correspondence.correspondences(rooted, steps)
 		supplier = {key: entries[0]["supplier"] if entries else None for key, entries in matches.items()}
 		dependents, paths, outputs = defaultdict(list), {}, {}
 		for spelling, key in wanted.items():
@@ -1601,6 +648,6 @@ class HexaViewOperator:
 		return facts, coverage
 
 
-__all__ = ["HexaViewOperator", "ViewDocument", "ViewRead", "ViewReadError"]
+__all__ = ["HexaViewOperator"]
 
 # EOF

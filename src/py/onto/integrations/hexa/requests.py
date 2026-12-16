@@ -38,7 +38,7 @@ ABSENT = object()
 # -----------------------------------------------------------------------------
 
 
-def valueText(value: object) -> str:
+def parameterText(value: object) -> str:
 	"""A key value as text, spelled as JavaScript's `String` spells it."""
 	if isinstance(value, bool):
 		return "true" if value else "false"
@@ -51,7 +51,7 @@ def templateFill(item: object, name: str, value: object) -> object:
 	"""A request template part with the input value: `"{name}"` is the value, `{name}` in a longer string its text."""
 	token = "{" + name + "}"
 	if isinstance(item, str):
-		return value if item == token else item.replace(token, valueText(value))
+		return value if item == token else item.replace(token, parameterText(value))
 	if isinstance(item, dict):
 		return {key: templateFill(entry, name, value) for key, entry in item.items()}
 	if isinstance(item, list):
@@ -70,7 +70,7 @@ def templateFillMany(item: object, values: dict, absent: str, parameters: dict) 
 			return None if absent == "null" else ABSENT
 		if len(names) == 1 and item == "{" + names[0] + "}":
 			return values[names[0]]
-		return RE_PLACEHOLDER.sub(lambda match: valueText(values[match[1]]) if match[1] in values else match[0], item)
+		return RE_PLACEHOLDER.sub(lambda match: parameterText(values[match[1]]) if match[1] in values else match[0], item)
 	if isinstance(item, dict):
 		filled = {key: templateFillMany(entry, values, absent, parameters) for key, entry in item.items()}
 		kept = {key: entry for key, entry in filled.items() if entry is not ABSENT}
@@ -184,7 +184,7 @@ def writeRequest(template: dict, values: dict) -> dict:
 def requestSource(read: ViewRead, request: dict, value: object) -> str:
 	"""A response's provenance token: the read's `source` template, else the request's API and path."""
 	if read.source is not None:
-		return read.source.replace("{" + read.input.name + "}", valueText(value))
+		return read.source.replace("{" + read.input.name + "}", parameterText(value))
 	return (request["api"] + ":" if "api" in request else "") + request["path"]
 
 

@@ -280,8 +280,11 @@ one. It is not a mapping scope's [reach](#reach).
   verb either way, an association role either way and a reference attribute
   either way, each to its declared type or a type specialising it. A
   population's fields are `viewFields(model, T)`: its attributes other than
-  references, the fields of its structured attributes and the attributes of
-  its facets, a contextual facet's aside. Both are in `onto.ontology.rooted`.
+  references, the fields of its structured attributes, the bounds of its
+  single ranges and the attributes of its facets, a contextual facet's aside.
+  Both are in `onto.ontology.rooted`. A range with a bound supplied lists
+  itself and that bound: selecting `Price` finds the bounds it has, each fact
+  naming its `member`, so an open-ended range needs no other selection.
 - **Listed.** A link is listed when its hop has a supplier in its path view's
   plan, and a field when its projection has one, each with the reads that
   supply it, in catalogue order. A path view the operator rejects lists
@@ -425,7 +428,11 @@ log, report = ops.result(program, result)
 | `runs.py` | Previous output, stale slots, retractions, safeguards, approval |
 | `operations.py` | `HexaBindingOperator`, `HexaMappingOperator` and their functional forms |
 | `catalogue.py` | `ViewRead`, list reads, link resolution and each view's reachable read steps; `Operation` and `OperationCatalogue` (spec-10) |
-| `views.py` | `HexaViewOperator`, supplier planning, execution, rooted view reports and view reach |
+| `views.py` | `HexaViewOperator`: planning, execution and rooted view reports |
+| `correspondence.py` | `FieldCorrespondence`: the mapping lines writing a view's fields, and the reads that supply them |
+| `listing.py` | `ListQueries`: list views' query tables and compiled queries (spec-09) |
+| `reach.py` | `ViewReach`: what path views from a key could retrieve |
+| `responses.py` | `ViewDocument`, `ViewReadError`, declared response checks, and failure reasons |
 | `requests.py` | Read and operation request templates filled into `RequestSend` requests, and provenance tokens |
 | `changes.py` | `SourceChange`: direct source changes through an operation's read, body, request and confirmation (spec-10) |
 | `sessions.py` | `SessionViewOperator` and `Session`: store reads beside a system's, notices and changes ([spec-09](spec-09-sessions.md)) |

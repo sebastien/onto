@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 
 from ..text import annotation, isName, isPath
-from .model import Attr, Decl, Model, RE_ATTR_PATH, ResolvedType, ViewPopulation, isAssociation, unkeyed
+from .model import MULTI, Attr, Decl, Model, RE_ATTR_PATH, ResolvedType, ViewPopulation, isAssociation, unkeyed
 
 # -----------------------------------------------------------------------------
 #
@@ -287,7 +287,8 @@ class RootedView:
 
 
 def viewAttributes(model: Model, owner: str) -> Iterator[tuple[str, ResolvedType]]:
-	"""The leaf attributes of a population, including structured fields and non-contextual facet members."""
+	"""The leaf attributes of a population, including structured fields, the bounds of single ranges and non-contextual
+	facet members."""
 	decl = model.get(owner)
 	attrs = model.entityAttrs(owner).values() if decl.kind == "entity" else decl.attrs
 
@@ -302,6 +303,9 @@ def viewAttributes(model: Model, owner: str) -> Iterator[tuple[str, ResolvedType
 					yield from leaves(member + ".", item, (*structs, struct.path))
 		else:
 			yield member, kind
+			# NOTE: Each bound is its own slot (spec-01 Ranges): an open-ended range may have only one.
+			if kind.kind == "range" and kind.element is not None and (attr.card or model.defaultCard) not in MULTI:
+				yield from ((f"{member}.{bound}", kind.element) for bound in ("Low", "High"))
 
 	for attr in attrs:
 		yield from leaves("", attr)

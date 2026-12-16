@@ -6,7 +6,7 @@ import re
 from typing import Any
 
 from ..binding.model import Binding, BindingLine, BindingScope
-from ..expressions import RESERVED, parseExpression, printExpression
+from ..expressions import RESERVED, parseExpression, printDocumentPath
 from ..text import isPath
 from .model import CONTAINER_TYPES, FIELD_TYPES, Inventory, InventoryField
 
@@ -48,11 +48,6 @@ def jsonType(value: Any) -> str | None:
 	return None
 
 
-def pathText(steps: Steps) -> str:
-	"""Print document path `steps` in binding syntax."""
-	return printExpression({"path": steps}, binding=True)
-
-
 def walk(value: Any, steps: Steps, found: dict[str, set[str]]) -> None:
 	"""Record list items and scalars below `steps`; plain objects are traversed, not listed."""
 	if isinstance(value, dict):
@@ -64,10 +59,10 @@ def walk(value: Any, steps: Steps, found: dict[str, set[str]]) -> None:
 		for item in value:
 			kind = jsonType(item)
 			if kind is not None and kind != "list":
-				found.setdefault(pathText(steps + [EACH]), set()).add(kind)
+				found.setdefault(printDocumentPath(steps + [EACH]), set()).add(kind)
 			walk(item, steps + [EACH], found)
 	elif (kind := jsonType(value)) is not None and steps:
-		found.setdefault(pathText(steps), set()).add(kind)
+		found.setdefault(printDocumentPath(steps), set()).add(kind)
 
 
 def pascalCase(text: str) -> str:

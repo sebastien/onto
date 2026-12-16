@@ -279,4 +279,50 @@ def test_default_binding_uses_unique_targets_and_scalar_ids():
 	assert defaultBinding(inventoryFromDocuments([{"rows": [{"tags": ["a"]}]}]), "Sheet").scopes == []
 
 
+# -----------------------------------------------------------------------------
+#
+# RANGES
+#
+# -----------------------------------------------------------------------------
+
+
+QUOTES = loadOntology([Source("quotes.onto", "@ontology Quotes\nQuote\n  Id Text {key}\n  Minimum Number\n  Maximum Number\n  Span Range<Number>\n")])
+OFFERS = loadOntology([Source("offers.onto", """@ontology Offers
+Limits =
+  Low Number
+  High Number
+Offer
+  Id Text {key}
+  Price Range<Number>
+  Limits Limits
+Terms of Offer
+  Period Range<Number>
+""")])
+BOUNDS = ["  Price.Low <- Minimum\n", "  Price.High <- Maximum\n", "  Price.Low <- Minimum\n  Price.High <- Maximum\n"]
+
+
+def offers(lines: str):
+	return mappingCoverage(QUOTES, OFFERS, loadMapping(QUOTES, OFFERS, Source("offers.map", "@mapping Quotes -> Offers\nQuote -> Offer\n  Id <- Id\n" + lines)))
+
+
+@pytest.mark.parametrize("lines", BOUNDS)
+def testEitherBoundAssignsARangeWhichMayBeOpenEnded(lines: str) -> None:
+	assert "Offer.Price" not in offers(lines).unassigned
+	binding = loadBinding(OFFERS, Source("offers.bind", "@binding Offers format=json\nOffer <- $ {id=id}\n  Id <- id\n" + lines.replace("Minimum", "min").replace("Maximum", "max")))
+	assert "Offer.Price" not in bindingCoverage(OFFERS, binding).unassigned
+
+
+def testABoundAssignsOnlyItsOwnRange() -> None:
+	assert {"Offer.Price", "Offer.Terms.Period"} <= set(offers("").unassigned)
+	assert "Offer.Terms.Period" not in offers("  Terms.Period.Low <- Minimum\n").unassigned
+	# A structure's fields named like bounds stay separate.
+	unassigned = offers("  Limits.Low <- Minimum\n").unassigned
+	assert "Offer.Limits.High" in unassigned and "Offer.Limits.Low" not in unassigned
+
+
+def testReadingABoundReadsItsRange() -> None:
+	rows = {(row.source, row.target, row.status) for row in offers("  Price.Low <- Span.Low\n").rows}
+	assert ("Quote.Span", "Offer.Price.Low", "direct") in rows
+
+
 # EOF

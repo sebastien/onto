@@ -1,7 +1,7 @@
 ---
 identity: "onto:component:hexa-integration"
 created: 2026-11-25T19:44:10.612619+00:00
-updated: 2026-12-16T20:11:19.190979+00:00
+updated: 2026-12-16T20:37:31.498878+00:00
 title: hexa integration component
 ---
 # hexa integration component
@@ -13,7 +13,8 @@ read catalogue, and bundles for the JavaScript runtime.
 
 - *Package*: `src/py/onto/integrations/hexa/`; spec-06 "Layout" lists its
   modules (compiler, vocabulary, stages, unfold, runs, writing, catalogue,
-  views, requests, changes, sessions, paging, host, bundle, operations, model).
+  views, correspondence, listing, reach, responses, requests, changes,
+  sessions, paging, host, bundle, operations, model).
 - *Interfaces*: `HexaBindingOperator` (`compile`, `result`, `formatsUpdate`,
   `approve`, `compileWrite`), `HexaMappingOperator`, `HexaViewOperator` (`plan`,
   `report`, `retrieve`, `runReads`, `changeSource`), `OperationCatalogue` for a

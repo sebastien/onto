@@ -27,6 +27,17 @@ IncomeTreatment of Income {ctx=Scenario}
   IsIncluded Boolean
 Scenario -considers-> Income
 """)]))
+RANGES = Model(loadOntology([Source("ranges.onto", """@ontology Ranges
+Size = Small|Large {ordered}
+Window =
+  Open Range<Date>
+Offer
+  Price Range<Number>
+  * Bands Range<Number>
+  Window Window
+Terms of Offer
+  Sizes Range<Size>
+""")]))
 
 
 def bound(model: Model, owner: str, link: tuple[str, str, str], member: str | None) -> RootedView:
@@ -50,6 +61,11 @@ def test_a_population_projects_its_attributes_structured_fields_and_facet_attrib
 		"Investor.Horizon", "Investor.RiskTolerance"]
 	# Associations project their own attributes; their roles are links.
 	assert viewFields(FINANCE, "Finance/Dividend") == ["Amount", "PayableDate"]
+
+
+def test_a_single_range_projects_whole_or_by_either_bound():
+	assert viewFields(RANGES, "Ranges/Offer") == ["Price", "Price.Low", "Price.High", "Bands", "Window.Open", "Window.Open.Low", "Window.Open.High",
+		"Terms.Sizes", "Terms.Sizes.Low", "Terms.Sizes.High"]
 
 
 def test_a_contextual_facets_members_are_not_projected_without_their_context():
@@ -90,7 +106,7 @@ Job(Person, Company)
 		assert link in viewLinks(model, owner)
 
 
-@pytest.mark.parametrize("model", [FINANCE, ADVICE], ids=["finance", "advice"])
+@pytest.mark.parametrize("model", [FINANCE, ADVICE, RANGES], ids=["finance", "advice", "ranges"])
 def test_every_link_and_field_resolves_as_a_views_lines_resolve_them(model):
 	types = [decl.path for decl in model.ontology.decls if decl.kind == "entity" or decl.kind == "relation" and decl.arrow is None]
 	for owner in types:

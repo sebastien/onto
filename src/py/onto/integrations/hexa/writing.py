@@ -16,7 +16,7 @@ from hexa.shapes import Any, Bool, DatePattern, Location, derive, loose, optiona
 
 from ...binding.model import Binding, BindingLine, BindingScope
 from ...conditions import isSingleValueTest
-from ...expressions import Expression, printExpression
+from ...expressions import Expression, printDocumentPath
 from ...formats.model import Formats
 from ...inventory.model import Inventory
 from ...inventory.operations import documentFields
@@ -80,10 +80,6 @@ class BindingWriteProgram:
 # UTILITIES
 #
 # -----------------------------------------------------------------------------
-
-
-def documentPath(steps: list[AnyValue]) -> str:
-	return printExpression({"path": steps}, binding=True) if steps else "$"
 
 
 def placeFragment(node: AnyValue, steps: list[AnyValue], fields: dict) -> dict:
@@ -165,7 +161,7 @@ def restoreWire(wire: dict, original: dict, body: dict, changes: dict, spellings
 			body[target] = version
 
 
-def comparable(value: AnyValue) -> str:
+def comparableValue(value: AnyValue) -> str:
 	"""A canonical value for comparison, without the reading program's reference types."""
 	return json.dumps(V.documentValue(value) if not isinstance(value, dict) or "ref" not in value else {"ref": value["ref"]}, sort_keys=True)
 
@@ -198,7 +194,7 @@ class WriteCompiler:
 		self.lossy: list[dict] = []
 
 	def fieldPath(self, scope: BindingScope, steps: list[str]) -> str:
-		return documentPath(list(scope.path["path"]) + steps)
+		return printDocumentPath(list(scope.path["path"]) + steps)
 
 	def chosen(self, path: str) -> str | None:
 		"""Return the selected writing format for a document path, if any."""
@@ -409,7 +405,7 @@ class Writer:
 				tree = occurrence.get("value", {})
 				record = records.get((scope.name, fragment.get("handle")))
 				for leaf in scope.leaves:
-					path = documentPath(scope.steps + leaf.steps)
+					path = printDocumentPath(scope.steps + leaf.steps)
 					if leaf.key and leaf.null and leaf.key in occurrence.get("nulls", {}) and (occurrence["nulls"][leaf.key] is None) == (leaf.null == "absent"):
 						setField(fragment["fields"], leaf.steps, None)
 					present, written = at(fragment["fields"], leaf.steps)
@@ -420,7 +416,7 @@ class Writer:
 						_, container = at(fragment["fields"], leaf.steps[:-1])
 						del container[leaf.steps[-1]]
 						continue
-					if record is not None and leaf.key and comparable(record.get("values", {}).get(leaf.key)) == comparable(tree.get(leaf.key)):
+					if record is not None and leaf.key and comparableValue(record.get("values", {}).get(leaf.key)) == comparableValue(tree.get(leaf.key)):
 						if "raw" in record:
 							found, raw = leaf.key in record["raw"], record["raw"].get(leaf.key)
 						else:

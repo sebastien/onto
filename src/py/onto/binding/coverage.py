@@ -6,7 +6,7 @@ from typing import Any
 
 from ..conditions import conditionPaths
 from ..coverage import CoverageReport, CoverageRow, Elements, coverageRows, impliedKeys
-from ..expressions import Expression, printExpression
+from ..expressions import Expression, printDocumentPath
 from ..inventory.model import CONTAINER_TYPES, Inventory
 from ..ontology.model import Model, Ontology
 from .model import Binding, BindingScope
@@ -69,10 +69,6 @@ def absolute(scope: Steps | None, steps: Steps, scopes: list[BindingScope] | Non
 	return result
 
 
-def pathText(steps: Steps) -> str:
-	return printExpression({"path": steps}, binding=True) if steps else "$"
-
-
 # -----------------------------------------------------------------------------
 #
 # OPERATIONS
@@ -100,7 +96,7 @@ class BindingCoverage:
 				continue
 			path = absolute(scope, steps, self.binding.scopes)
 			if path:
-				self.reads.setdefault(pathText(path), []).append((target, status, note))
+				self.reads.setdefault(printDocumentPath(path), []).append((target, status, note))
 
 	def scope(self, scope: BindingScope) -> None:
 		steps = scope.path["path"]
@@ -137,7 +133,7 @@ class BindingCoverage:
 		types = inventory.types()
 		excluded: dict[str, tuple[str, str | None]] = {}
 		for exclusion in self.binding.exclusions:
-			prefix = pathText(absolute(None, exclusion.path["path"]))
+			prefix = printDocumentPath(absolute(None, exclusion.path["path"]))
 			for path in types:
 				if path == prefix or path.startswith(prefix + ".") or path.startswith(prefix + "["):
 					excluded.setdefault(path, (exclusion.reason, exclusion.doc))

@@ -75,7 +75,7 @@ def tokenized(claim: dict, sources: dict[str, str]) -> dict:
 	return result
 
 
-def comparable(claim: dict) -> dict:
+def comparableClaim(claim: dict) -> dict:
 	"""Value and metadata other than `at` (and log-specific numbering)."""
 	return {key: value for key, value in claim.items() if key not in IGNORED}
 
@@ -194,7 +194,7 @@ class Rerun:
 				olderSources.add(src)
 				output += [claim for claim in mine if slotKey(claim) not in bySlot]
 				continue
-			kept = [claim for claim in mine if not any(comparable(claim) == comparable(item) for item in bySlot.get(slotKey(claim), []))]
+			kept = [claim for claim in mine if not any(comparableClaim(claim) == comparableClaim(item) for item in bySlot.get(slotKey(claim), []))]
 			# A kept facet keeps its statement's existence claim: in text, `h[F]` also asserts existence.
 			statements = {claim["n"] for claim in kept if "facet" in claim}
 			output += [claim for claim in mine if claim in kept or claim["n"] in statements]

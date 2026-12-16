@@ -24,7 +24,8 @@ from ...store.runtime import StoreError
 from .bundle import SESSION_BUNDLE_FORMAT, viewBundle
 from .catalogue import ListFilter, ListKeys, ListRead
 from .paging import PopulationPages, SessionCache
-from .views import HexaViewOperator, ReadOutcome, ViewReadError, readWaves
+from .responses import ViewReadError
+from .views import HexaViewOperator, ReadOutcome, readWaves
 
 # -----------------------------------------------------------------------------
 #

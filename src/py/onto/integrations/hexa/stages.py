@@ -136,7 +136,7 @@ def cleanValue(value: AnyValue, types: dict[str, str]) -> AnyValue:
 	return value
 
 
-def handleOf(value: AnyValue) -> str | None:
+def referenceHandle(value: AnyValue) -> str | None:
 	if isinstance(value, dict) and "ref" in value:
 		return value["ref"]
 	return value if isinstance(value, str) else None
@@ -258,7 +258,7 @@ class ClaimsBuilder:
 			meta = {**meta, "valid": record["documentValid"]}
 		valid = record.get("valid")
 		self.exists(handle, {**meta, **({"valid": valid} if isinstance(valid, str) else {})})
-		ctx = handleOf(record.get("ctx"))
+		ctx = referenceHandle(record.get("ctx"))
 		relation = self.model.get(typePath)
 		for name, value in record.get("facets", {}).items():
 			if value is True:

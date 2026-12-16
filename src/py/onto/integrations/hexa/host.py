@@ -13,7 +13,7 @@ from ...text import Source
 from .catalogue import ListPage, Operation, OperationCatalogue, ViewRead, readSelection
 from .operations import HexaBindingOperator
 from .requests import checkRequest
-from .views import checkDeclaration
+from .responses import checkDeclaration
 
 # -----------------------------------------------------------------------------
 #

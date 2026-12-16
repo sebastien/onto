@@ -232,6 +232,11 @@ class Elements:
 			return found[0] if found else None
 		if target:
 			target = unkeyed(target)  # `Phones[Mobile].Number` assigns the field `Phones.Number`
+			# NOTE: A range may be open-ended: either of its bounds assigns it.
+			whole, _, bound = target.rpartition(".")
+			attr = self.model.lookup(path, whole) if bound in ("Low", "High") and whole else None
+			if attr and self.model.resolveType(attr.type, attr.ann).kind == "range":
+				target = whole
 			return f"{self.owner(path, target.split('.')[0])}.{target}"
 		return None
 

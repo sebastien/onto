@@ -13,13 +13,13 @@ from dataclasses import replace
 from decimal import Decimal as Exact, InvalidOperation
 import json
 import math
-import re
 from typing import Any as AnyValue
 
 from hexa.shapes import Any, Bool, DateOnly, DatePattern, DateTime, Decimal, DecimalText, Failure, Gap, Num, Text, Timed, codec, codes, either, transform, where
 
 from ...functions.model import FunctionResult
 from ...functions.runtime import FunctionEvaluator, patternFormat, patternParse
+from ...handles import decodeKey, encodeKey
 from ...observations.model import RE_DURATION, dateBounds, timestampValue, canonicalNumber, parseInterval
 
 # -----------------------------------------------------------------------------
@@ -31,8 +31,6 @@ from ...observations.model import RE_DURATION, dateBounds, timestampValue, canon
 
 ABSENT_VALUE = {"absent": True}
 UNKNOWN = {"unknown": True}
-RE_ENCODED = re.compile(r"(?:[A-Za-z0-9]|_[0-9A-F]{2})*")
-RE_PLAIN = re.compile(r"[A-Za-z0-9]")
 DURATION_SECONDS = {"Second": 1, "Minute": 60, "Hour": 3600, "Day": 86400, "Week": 604800}
 DURATION_MONTHS = {"Month": 1, "Year": 12}
 BUILTINS = {
@@ -108,30 +106,6 @@ def textOf(value: AnyValue) -> str | None:
 	if isinstance(value, dict) and "ref" in value:
 		return value["ref"]
 	return None
-
-
-def encodeKey(key: str) -> str:
-	"""Every character outside `[A-Za-z0-9]` as `_` and the uppercase hex of its UTF-8 bytes (spec-04)."""
-	return "".join(char if RE_PLAIN.fullmatch(char) else "".join(f"_{byte:02X}" for byte in char.encode()) for char in key)
-
-
-def decodeKey(text: str) -> str | None:
-	"""Invert `encodeKey`, or None when `text` is not such an encoding."""
-	if not RE_ENCODED.fullmatch(text):
-		return None
-	data = bytearray()
-	index = 0
-	while index < len(text):
-		if text[index] == "_":
-			data.append(int(text[index + 1:index + 3], 16))
-			index += 3
-		else:
-			data += text[index].encode()
-			index += 1
-	try:
-		return data.decode()
-	except UnicodeDecodeError:
-		return None
 
 
 def keyText(key: AnyValue) -> str:

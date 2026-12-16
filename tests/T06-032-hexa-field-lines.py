@@ -10,7 +10,7 @@ import pytest
 
 pytest.importorskip("hexa.shapes")
 
-from onto.integrations.hexa.views import writesViewField  # noqa: E402
+from onto.integrations.hexa.correspondence import writesViewField  # noqa: E402
 from onto.ontology.model import Model, isAssociation  # noqa: E402
 from onto.ontology.rooted import fieldFor, viewFields, viewLinks  # noqa: E402
 from tests.reach import COMPOSED, analyses, contacts, exchange  # noqa: E402
@@ -45,7 +45,7 @@ def test_the_lines_writing_a_field_are_those_writes_view_field_accepts(name):
 	fields = list(everyField(operator.targetModel))
 	assert fields
 	for field in fields:
-		assert operator.fieldLines(field) == scanned(operator, field), field
+		assert operator.correspondence.fieldLines(field) == scanned(operator, field), field
 
 
 @pytest.mark.parametrize("name", OPERATORS)

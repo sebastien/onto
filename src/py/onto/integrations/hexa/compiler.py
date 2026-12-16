@@ -204,10 +204,6 @@ def raisePath(expr: Expression) -> Expression:
 	return expr
 
 
-def functionEvaluator(ontology: Ontology, libraries: list[FunctionLibrary], functions: list, maps: list, implementations: dict) -> FunctionEvaluator:
-	return FunctionEvaluator([ontology], libraries, functions, maps, implementations)
-
-
 def conditionValue(condition: dict, pathValue) -> AnyValue:
 	"""A condition as a template boolean (spec-04 Conditions): `pathValue(steps)` reads a test's path.
 

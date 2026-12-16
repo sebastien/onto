@@ -74,12 +74,12 @@ export function checkedDocument(read, name, value, request, result, access) {
 // -----------------------------------------------------------------------------
 
 /** A key value as text (`String`). */
-const valueText = value => String(value);
+const parameterText = value => String(value);
 
 /** A request template part with the input value: `"{name}"` is the value, `{name}` in a longer string its text. */
 function templateFill(item, name, value) {
 	const token = `{${name}}`;
-	if (typeof item === "string") return item === token ? value : item.split(token).join(valueText(value));
+	if (typeof item === "string") return item === token ? value : item.split(token).join(parameterText(value));
 	if (Array.isArray(item)) return item.map(entry => templateFill(entry, name, value));
 	if (item && typeof item === "object") return Object.fromEntries(Object.entries(item).map(([key, entry]) => [key, templateFill(entry, name, value)]));
 	return item;
@@ -97,7 +97,7 @@ function templateFillMany(item, values, absent, parameters) {
 			return absent === "null" ? null : ABSENT;
 		}
 		if (names.length === 1 && item === `{${names[0]}}`) return values[names[0]];
-		return item.replace(RE_PLACEHOLDER, (match, name) => Object.hasOwn(values, name) ? valueText(values[name]) : match);
+		return item.replace(RE_PLACEHOLDER, (match, name) => Object.hasOwn(values, name) ? parameterText(values[name]) : match);
 	}
 	if (Array.isArray(item)) {
 		const kept = item.map(entry => templateFillMany(entry, values, absent, parameters)).filter(entry => entry !== ABSENT);
@@ -163,7 +163,7 @@ export function listRequestFor(read, values) {
 
 /** A response's provenance token: the read's `source` template, else the request's API and path. */
 export function requestSource(read, request, value) {
-	if (read.source !== undefined) return read.source.split(`{${read.input.name}}`).join(valueText(value));
+	if (read.source !== undefined) return read.source.split(`{${read.input.name}}`).join(parameterText(value));
 	return (request.api !== undefined ? request.api + ":" : "") + request.path;
 }
 

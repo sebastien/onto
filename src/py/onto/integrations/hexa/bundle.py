@@ -19,7 +19,7 @@ from hexa.template import compileTemplate
 
 from ...binding.model import bindingBy
 from ...functions.operations import resolveSignature
-from ...ontology.facts import NUMERIC, attrJson, modelJson
+from ...ontology.facts import NUMERIC, modelJson
 from ...ontology.model import Model, ResolvedType, TypeExpr, ViewInput, isSetValued
 from ...ontology.rooted import Field, Hop, RootedView
 from ...text import annotation
@@ -256,7 +256,7 @@ def viewJson(operator: AnyValue, name: str, view: RootedView) -> dict:
 		"typeSelections": view.typeSelections, "defaults": view.defaults, **({"pages": dict(view.pages)} if view.pages else {}), "steps": operator.steps[name],
 		**{key: value for key, value in (("page", view.page), ("max", view.max)) if value is not None},
 		**({"list": operator.listQueries[name]} if name in getattr(operator, "listQueries", {}) else {}),
-		"matches": operator.correspondences(view, operator.steps[name])}
+		"matches": operator.correspondence.correspondences(view, operator.steps[name])}
 
 
 def writeProgramJson(binder, program) -> dict:

@@ -17,7 +17,7 @@ from ...ontology.model import Ontology
 from ...text import FormatError
 from .catalogue import CompiledOperation, Operation, OperationCatalogue, originalPaths, readSelection, sourceKey
 from .model import BindingProgram
-from .requests import requestFor, valueText, writeRequest
+from .requests import requestFor, parameterText, writeRequest
 from .stages import cleanValue
 from .vocabulary import isAbsent
 from .writing import BindingWriteProgram, at, pointerSteps, restoreWire
@@ -270,7 +270,7 @@ class SourceChange:
 				current = row["values"]
 				read = self.catalogue.reads[op.read]
 				for (kind, member), allowed in readSelection(self.catalogue.model, read.selects or {}).items():
-					if kind == self.subject and (member not in current or valueText(current[member]) not in allowed):
+					if kind == self.subject and (member not in current or parameterText(current[member]) not in allowed):
 						return entry | {"status": "conflict", "current": {member: current.get(member)}}
 				if any((slot in current) != (slot in self.seen) or current.get(slot) != self.seen.get(slot) for slot in changes):
 					return entry | {"status": "conflict", "current": {k: current[k] for k in changes if k in current}}
