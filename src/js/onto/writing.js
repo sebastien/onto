@@ -43,6 +43,47 @@ function prune(fields) {
 
 const fieldAt = (object, path) => path.reduce((node, key) => node != null && Object.hasOwn(node, key) ? node[key] : undefined, object);
 
+/** Bind assignments on a selected row and restore the declared DTO types before applying an envelope. */
+export function selectedWriter(operator, op, slots, presence, spec) {
+	const prepare = checkedProjection(spec);
+	const leaves = new Map(op.wire.leaves.map(leaf => [leaf[0], leaf]));
+	const identity = leaves.get(op.recordKey)?.[1];
+	if (!identity || leaves.size !== op.wire.leaves.length || !slots.length || new Set(slots).size !== slots.length)
+		throw Error(`Ambiguous source operation ${op.name}`);
+	const assignments = slots.map(key => {
+		if (!leaves.has(key) || !op.slots.includes(key) || key === op.recordKey)
+			throw Error(`Unbound correction ${op.name}.${key}`);
+		return leaves.get(key);
+	});
+	const integers = op.wire.leaves.filter(([key]) => op.types[key].builtin === "Integer");
+	const scalar = value => typeof value === "number" ? String(value) : value;
+	return async (row, value) => {
+		const fields = Object.fromEntries(assignments.map(([p, source, target]) => {
+			const was = fieldAt(row, source), next = assignments.length === 1 ? value : fieldAt(value, target);
+			return [p, { ...(was !== undefined && { observed: scalar(was) }), value: scalar(next ?? null) }];
+		}));
+		const change = prepare({ key: fieldAt(row, identity), fields });
+		if (change.operation !== op.name || change.changes.some(({ p, ...edit }) =>
+			Object.hasOwn(edit, "was") !== Object.hasOwn(fields[p], "observed"))) throw Error("Incomplete selected update");
+		const plan = await operator.planUpdate(change, { status: 200, data: row });
+		if (plan.status !== "planned") throw Error(`Cannot bind ${op.name}`);
+		const { body } = plan.request;
+		if (presence) for (const [key, [root]] of leaves.values()) {
+			const flag = presence[root];
+			if (flag && Object.hasOwn(row, root)) body[flag] = true;
+			if (!flag && !Object.hasOwn(row, root)) throw Error(`Missing source field ${key}`);
+		}
+		for (const [key, , target] of integers) {
+			const raw = fieldAt(body, target);
+			if (raw == null) continue;
+			const number = Number(raw);
+			if (!Number.isSafeInteger(number)) throw Error(`Invalid integer ${key}`);
+			fieldAt(body, target.slice(0, -1))[target.at(-1)] = number;
+		}
+		return plan.request;
+	};
+}
+
 /** Copy a fresh document and fill only the defaults declared for this projection. */
 export function withDefaults(row, defaults) {
 	const result = structuredClone(row);
@@ -58,6 +99,43 @@ export function documentProjection(operation) {
 	return { fields, project: row => reshape(read, fields, row) };
 }
 
+/** Bind a compiled condition once. */
+export function predicate(spec) {
+	for (const [name, entry] of Object.entries(spec.slots)) slot(name, decode(entry.shape));
+	const shape = decode(spec.check);
+	return value => !errors(value, shape).length;
+}
+
+/** Resolve the compiled projection and verify its output before constructing a request. */
+export function checkedProjection(spec) {
+	const { project } = documentProjection(spec), verify = predicate(spec.verify);
+	return source => {
+		const output = project(source);
+		if (!verify({ source, output })) throw Error("Inconsistent command projection");
+		return output;
+	};
+}
+
+/** Overlay only the checked wire fields. The complete prediction stays available for read-back. */
+export function documentPayload(spec) {
+	const project = checkedProjection(spec);
+	return source => {
+		const { base, patch } = project(source);
+		return { ...base, ...patch };
+	};
+}
+
+/** Compare projected snapshots, masking only declared server-generated paths. */
+export function snapshotCheck(spec) {
+	const project = checkedProjection(spec.project), saved = predicate(spec.saved);
+	function snapshot(view) {
+		const value = project(view);
+		for (const path of spec.ignore) place(value, path.slice(0, -1), { [path.at(-1)]: null });
+		return value;
+	}
+	return (before, after) => saved({ expected: snapshot(before), saved: snapshot(after) });
+}
+
 /** Bind an open document projection once. Apply edits only to a caller-owned draft. */
 export function documentUpdate(operation) {
 	if (operation.effect !== "update") throw Error("Expected a document update");
@@ -70,7 +148,7 @@ export function documentUpdate(operation) {
 			const patch = reshape(fields, body, edits);
 			for (const key of Object.keys(edits)) {
 				const path = paths[key], value = fieldAt(patch, path);
-				if (value === undefined) throw Error(`Missing document assignment: ${key}`);
+				if (value === undefined || !jsonEqual(value, edits[key])) throw Error(`Invalid document assignment: ${key}`);
 				if (value === null && collapse.includes(key)) set(target, path.slice(0, -1), null);
 				else if (replace.includes(key)) set(target, path.slice(0, -1), { [path.at(-1)]: value });
 				else set(target, path, value);
@@ -93,12 +171,14 @@ export function documentUpdate(operation) {
 }
 
 /** Match the one server-generated key without relying on response order. */
-export function assignedId(wanted, saved, key = "id") {
+export function assignedId(wanted, saved, key, assign) {
 	const existing = new Set(wanted.map(row => row[key]));
 	const added = saved.filter(row => !existing.has(row[key]));
 	const pending = wanted.filter(row => row[key] === null);
-	if (added.length !== 1 || pending.length !== 1) return null;
-	return pending[0][key] = added[0][key];
+	if (added.length !== 1 || pending.length !== 1 || new Set(saved.map(row => row[key])).size !== saved.length) return null;
+	const value = added[0][key];
+	wanted[wanted.indexOf(pending[0])] = assign({ row: pending[0], value });
+	return value;
 }
 
 /** Convert a checked decimal to exact fixed-point units, without rounding. */
@@ -143,6 +223,18 @@ function differenceProjection({ parent, child, base, sum, link, result, scale, w
 /** Plan one edit against a fresh replacement document, keeping derived effects out of the payload. */
 export function replacementDocument(plan, groups) {
 	const { key, owner, lists, difference } = plan;
+	const write = Object.fromEntries(Object.entries(groups).map(([name, group]) => [name, documentPayload(group.write)]));
+	const saved = predicate(plan.saved);
+	const projectState = checkedProjection(plan.state), peerPayload = plan.peer && documentPayload(plan.peer);
+	const overlay = Object.fromEntries(lists.map(name => [name, documentPayload(groups[name].overlay)]));
+	const normalized = Object.fromEntries(Object.entries(groups).filter(([, group]) => group.item)
+		.map(([name, group]) => [name, documentPayload(group.normalized)]));
+	const insert = Object.fromEntries(lists.map(name => [name, checkedProjection(groups[name].insert)]));
+	const generated = Object.fromEntries(lists.map(name => [name, documentPayload(groups[name].generated)]));
+	const positions = Object.fromEntries(lists.filter(name => groups[name].index).map(name => [name, documentPayload(groups[name].position)]));
+	const shared = plan.shared && checkedProjection(plan.shared);
+	const defaults = Object.keys(plan.shared?.fields ?? {}).map(field => [[field], null]);
+	const common = row => shared(withDefaults(row, defaults));
 	const predict = differenceProjection(difference, key);
 	const unique = rows => new Set(rows.map(row => row[key])).size === rows.length;
 	const linked = (rows, value) => value == null || rows.some(row => row[key] === value);
@@ -155,10 +247,19 @@ export function replacementDocument(plan, groups) {
 	function rest(data, selected, ignore) {
 		const other = Object.fromEntries(Object.entries(data).filter(([name, value]) => value != null && !ignore.includes(name)));
 		const group = groups[selected], item = group?.item;
-		if (item) other[selected] = data[selected].map(row => ({ ...row, [item]: comparable(group, row[item]) }));
+		if (item) other[selected] = data[selected].map(row => normalized[selected]({ row, value: comparable(group, row[item]) }));
 		return other;
 	}
+	const ignore = [...lists, ...plan.ignore];
+	function state(data, collection, peer) {
+		const result = { rest: rest(data, collection, ignore) };
+		for (const name of lists)
+			result[name] = data[name].map(row => comparable(groups[name], row)).sort((a, b) => a[key] - b[key]);
+		if (shared) result.peer = rest(peer, null, []);
+		return projectState(result);
+	}
 	return {
+		consistent: (data, peer) => !shared || jsonEqual(common(data), common(peer)),
 		valid(data, ownerId) {
 			return plan.empty.every(name => !data[name].length) && lists.every(name => {
 				const rows = data[name], group = groups[name];
@@ -166,42 +267,40 @@ export function replacementDocument(plan, groups) {
 					(group.checkLinks ?? []).every(field => linked(data[group.references[field]], row[field])));
 			});
 		},
-		plan(data, ownerId, { collection, id, fields, remove }, external) {
-			const group = groups[collection], payload = structuredClone(data);
-			const rows = group.item ? payload[collection].map(row => row[group.item]) : payload[collection];
-			const row = group.root ? payload : rows.find(item => item[key] === id);
+		plan(data, ownerId, input, external) {
+			const { collection, id, fields, remove } = input;
+			const group = groups[collection], document = structuredClone(data);
+			const rows = group.item ? document[collection].map(row => row[group.item]) : document[collection];
+			const row = group.root ? document : rows.find(item => item[key] === id);
 			if (id !== null && !row) return { missing: true };
 			if (remove) {
 				rows.splice(rows.indexOf(row), 1);
 				for (const [child, link] of Object.entries(group.cascade ?? {}))
-					payload[child] = payload[child].filter(item => item[link] !== id);
+					document[child] = document[child].filter(item => item[link] !== id);
 			} else {
 				for (const [field, source] of Object.entries(group.references))
-					if (!linked(external[source] ?? payload[source], fields[field])) return { error: plan.missingReference };
-				const target = row ?? { [key]: null, [owner]: ownerId, ...group.create };
+					if (!linked(external[source] ?? document[source], fields[field])) return { error: plan.missingReference };
+				const seed = !row && insert[collection]({ owner: ownerId, input });
+				const target = row ?? seed.row;
 				const previous = row && comparable(group, row);
-				group.writer.apply(target, row ? fields : { ...group.initial, ...fields });
+				group.writer.apply(target, row ? fields : overlay[collection]({ defaults: seed.defaults, fields }));
 				if (group.required && !target[group.required]) return { error: plan.missingRequired };
 				if (!row) rows.push(target);
 				else if (jsonEqual(previous, comparable(group, target))) return { expected: data };
 			}
-			if (group.index && (remove || !row)) rows.forEach((item, i) => { item[group.index] = i; });
-			const expected = structuredClone(payload);
-			predict(data, expected);
-			return { expected, payload, collection };
+			if (group.index && (remove || !row)) document[collection] = rows.map((row, value) => positions[collection]({ row, value }));
+			const payload = write[collection](group.root ? { input, edited: document } : { input, before: data, edited: document });
+			if (!jsonEqual(payload, document)) throw Error("Unbound replacement change");
+			predict(data, document);
+			return { expected: document, payload, collection };
 		},
-		confirm({ expected, collection }, data, shared, before, after) {
-			if (shared && (!shared.every(field => jsonEqual(expected[field] ?? null, after[field] ?? null)) ||
-				!jsonEqual(rest(before, null, shared), rest(after, null, shared)))) return null;
+		confirm({ expected, collection }, data, before, after) {
+			const peer = shared && peerPayload({ before, fields: common(expected) });
 			for (const name of lists) {
-				const sorted = rows => rows.map(row => comparable(groups[name], row)).sort((a, b) => a[key] - b[key]);
-				const wanted = expected[name].map(row => ({ ...row })), saved = data[name];
-				if (wanted.length !== saved.length || !unique(saved)) return null;
-				if (wanted.some(row => row[key] === null) && !assignedId(wanted, saved, key)) return null;
-				if (!jsonEqual(sorted(wanted), sorted(saved))) return null;
+				const rows = expected[name];
+				if (rows.some(row => row[key] === null) && !assignedId(rows, data[name], key, generated[name])) return null;
 			}
-			const ignore = [...lists, ...plan.ignore];
-			return jsonEqual(rest(expected, collection, ignore), rest(data, collection, ignore)) ? {} : null;
+			return saved({ expected: state(expected, collection, peer), saved: state(data, collection, after) }) ? {} : null;
 		},
 	};
 }
@@ -299,6 +398,7 @@ export function confirmWire(wire, before, after, changes) {
 		const expected = pending.delete(key) ? changes[key] : read(before);
 		const saved = read(after);
 		if (expected === saved) continue;
+		if (expected === undefined || saved === undefined) return false;
 		if (typeof expected === "string" && typeof saved === "string" && wire.numbers.includes(key)) {
 			if (canonicalNumber(expected) === canonicalNumber(saved)) continue;
 		}

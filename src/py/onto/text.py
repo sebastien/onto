@@ -232,15 +232,18 @@ def annotation(pairs: Annotations | None, key: str) -> str | bool | None:
 def parseArguments(text: str, loc: Loc | None, diag: Diagnostics) -> list[tuple[str, str]]:
 	"""Parse directive arguments `text` as `k=v k=v`, reporting errors in `diag`."""
 	pairs: list[tuple[str, str]] = []
+	seen = set()
 	for item in text.split():
 		match = RE_ARGUMENT.fullmatch(item)
 		if not match or not isToken(match.group(2)):
 			diag.error("directive", f"Invalid argument '{item}'", loc)
 			continue
-		if any(k == match.group(1) for k, _ in pairs):
-			diag.error("directive", f"Duplicate argument '{match.group(1)}'", loc)
+		key = match.group(1)
+		if key in seen:
+			diag.error("directive", f"Duplicate argument '{key}'", loc)
 			continue
-		pairs.append((match.group(1), match.group(2)))
+		seen.add(key)
+		pairs.append((key, match.group(2)))
 	return pairs
 
 

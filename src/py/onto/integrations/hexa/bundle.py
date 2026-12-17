@@ -14,7 +14,7 @@ from dataclasses import asdict
 from typing import Any as AnyValue
 
 from hexa.shape import SLOTS, Slot, children as shapeChildren, compileShape, references as shapeSlots
-from hexa.shapes import Any, encode, loose, nullable, slot
+from hexa.shapes import Any, Int, List, Struct, Tuple, encode, loose, nullable, slot
 from hexa.template import compileTemplate
 
 from ...binding.model import bindingBy
@@ -78,6 +78,27 @@ def condition(shape):
 	return {"slots": slotsJson(shapeSlots(compileShape(shape))), "check": encode(shape)}
 
 
+def checkedProjection(source, target):
+	"""Bind a request fragment and check its complete output against the same source captures."""
+	read = condition(source)
+	return {"slots": read["slots"], "read": read["check"], "fields": encode(target),
+		"verify": condition({"source": source, "output": target})}
+
+
+def documentPayload(name, preserve=(), *, collection=None, selected=None, input=None):
+	"""Keep an open document intact except for the explicitly projected wire collections."""
+	document = slot(name + ".Document", Struct)
+	source = {"expected": document}
+	patch = {field: Tuple() for field in preserve}
+	if input is not None:
+		source.update(input=loose(input), selected=selected)
+	if collection:
+		if collection in patch:
+			raise ValueError("Selected collection cannot be preservation-only")
+		patch[collection] = Tuple(selected) if selected is not None else Tuple()
+	return checkedProjection(source, {"base": document, "patch": patch})
+
+
 def transitionStage(reads, check, *, select=None, **rules):
 	"""Check a wave of dependent reads and optionally bind one key for the next wave."""
 	slots = shapeSlots(compileShape(check))
@@ -115,9 +136,24 @@ def transitionOperation(name, request, *, preserve, changes, generated=None, che
 		"check": encode(check) if check else None, **rules}
 
 
-def replacementDocument(groups, *, key, owner, external, difference, **rules):
+def rowAssignment(name, field, kind):
+	"""Project one derived field while retaining the complete row."""
+	row, value = slot(name + ".Row", Struct), slot(name + ".Value", kind)
+	return checkedProjection({"row": row, "value": value}, {"base": row, "patch": {field: value}})
+
+
+def editOverlay(name):
+	"""Preserve the complete sparse edit over the writer's declared defaults."""
+	base, patch = slot(name + ".Defaults", Struct), slot(name + ".Fields", Struct)
+	return checkedProjection({"defaults": base, "fields": patch}, {"base": base, "patch": patch})
+
+
+def replacementDocument(groups, *, prefix, identity, key, owner, external, difference, shared=(), **rules):
 	"""Compile a whole-document replacement with keyed lists and a read-back-only aggregate."""
 	lists = [name for name, group in groups.items() if not group.get("root") and not group.get("item")]
+	principal = slot(prefix + ".Owner", identity)
+	document = slot(prefix + ".Document", loose(dict.fromkeys(lists, List)))
+	state = {"rest": slot(prefix + ".Rest", Struct)}
 	for name, group in groups.items():
 		paths = group["paths"]
 		for field, target in group.get("references", {}).items():
@@ -128,12 +164,41 @@ def replacementDocument(groups, *, key, owner, external, difference, **rules):
 				raise ValueError(f"Invalid cascade: {name} -> {child}.{field}")
 		if name in lists and (key in paths or owner in paths):
 			raise ValueError(f"Writable replacement identity: {name}")
+		source = {"input": loose({"collection": name})}
+		patch = {}
+		if group.get("root"):
+			source["edited"] = document
+		else:
+			source["before"] = document
+			patch = {field: slot(prefix + ".Write." + field, List) for field in (name, *group.get("cascade", {}))}
+			source["edited"] = loose(patch)
+		group["write"] = checkedProjection(source, {"base": document, "patch": patch})
+		if group.get("item"):
+			group["normalized"] = rowAssignment(prefix + "." + name + ".Normalized", group["item"], Struct)
+		if name in lists:
+			group["overlay"] = editOverlay(prefix + "." + name)
+			group["generated"] = rowAssignment(prefix + "." + name + ".Generated", key, identity)
+			if group.get("index"):
+				group["position"] = rowAssignment(prefix + "." + name + ".Position", group["index"], Int)
+			seed = group.pop("create", {})
+			if key in seed or owner in seed:
+				raise ValueError(f"Invalid replacement seed: {name}")
+			group["insert"] = checkedProjection({"owner": principal, "input": loose({"collection": name, "id": None})},
+				{"row": {key: None, owner: principal, **seed}, "defaults": dict.fromkeys(paths)})
+			state[name] = slot(prefix + "." + name, List)
 	parent, child = difference["parent"], difference["child"]
 	if (parent not in lists or child not in lists or groups[child]["references"].get(difference["link"]) != parent
 		or difference["base"] not in groups[parent]["amounts"] or difference["sum"] not in groups[child]["amounts"]
 		or difference["result"] in groups[parent]["paths"]):
 		raise ValueError("Invalid derived difference")
-	return {"key": key, "owner": owner, "lists": lists, "difference": {**difference,
+	if shared:
+		values = {field: slot(prefix + ".Shared." + field, Any) for field in shared}
+		state["peer"] = slot(prefix + ".Peer", Struct)
+		rules["shared"] = checkedProjection(loose(values), values)
+		rules["peer"] = checkedProjection({"before": state["peer"], "fields": values}, {"base": state["peer"], "patch": values})
+	return {"key": key, "owner": owner, "lists": lists,
+		"state": checkedProjection(state, state),
+		"saved": condition({"expected": state, "saved": state}), "difference": {**difference,
 		"when": encode(difference["when"]), "number": encode(difference["number"])}, **rules}
 
 
@@ -165,7 +230,7 @@ def relatedRows(request, shape, *, key, rows=None, item=None, count=None, identi
 
 
 def collectionEdit(operation, collection, *, key, link, owner=None, guards=(), membership=None,
-		preserve=(), order="stored", **rules):
+		preserve=(), order="stored", payloadName="Collection.Payload", **rules):
 	"""Bind a document writer to one owned collection and its confirmation policy."""
 	if operation["effect"] != "update" or order not in ("stored", "key", "append"):
 		raise ValueError(f"Invalid collection writer: {collection}")
@@ -177,6 +242,8 @@ def collectionEdit(operation, collection, *, key, link, owner=None, guards=(), m
 	if membership and membership["actions"]["operations"]["move"]["child"] != collection:
 		raise ValueError(f"Unbound membership: {collection}")
 	return {"effect": "collection", "list": collection, "key": key, "link": link, "owner": owner,
+		"overlay": editOverlay(payloadName),
+		"payload": documentPayload(payloadName, preserve),
 		"order": order, "preserve": list(preserve), "membership": membership,
 		"guards": [{"when": encode(loose(when)), "require": encode(loose(require) if isinstance(require, dict) else require), "message": message}
 			for when, require, message in guards], **rules}

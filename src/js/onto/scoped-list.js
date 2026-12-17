@@ -5,6 +5,24 @@ import { bindStage, transitionReads } from "./transitions.js";
 import { jsonEqual } from "./values.js";
 import { documentUpdate } from "./writing.js";
 
+/** One update supplies the display. Reject overlapping input shapes rather than choosing by registration order. */
+export function scopedActions(plans, idShape, conversions) {
+	const actions = Object.values(plans).map(plan => scopedList(plan, idShape, conversions));
+	const updates = actions.filter(action => action.effect === "update");
+	if (updates.length !== 1) throw Error("Expected one list display");
+	function select(input) {
+		const matches = actions.filter(action => action.valid(input));
+		return matches.length === 1 ? matches[0] : null;
+	}
+	return { versioned: true, company: false, select, display: updates[0].display,
+		valid: input => !!select(input),
+		prepare(input, keys, read) {
+			if (input === null) return updates[0].display(keys, read);
+			const action = select(input);
+			return action ? action.prepare(input, keys, read) : { invalid: true };
+		} };
+}
+
 /** Bind a trusted list operation once. Route keys and the principal come from the host. */
 export function scopedList(plan, idShape, conversions) {
 	for (const [name, entry] of Object.entries(plan.slots)) slot(name, decode(entry.shape));
@@ -55,7 +73,7 @@ export function scopedList(plan, idShape, conversions) {
 	}
 
 	return {
-		valid,
+		valid, effect: plan.effect,
 		async display(keys, readJson, allow = false) {
 			const view = await snapshot(readJson, keys, true);
 			if (plan.rowsOnly) return view.map(project);

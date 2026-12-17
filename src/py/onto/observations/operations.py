@@ -413,15 +413,24 @@ def reconcileObservations(ontology: Ontology, observations: Observations, mode: 
 	diag.check()
 	claims, instances = state.claims, state.instances
 	conflicted: set[int] = set()
-	# ponytail: pairwise conflict check; group by slot if large observation logs make this measurable.
-	for index, left in enumerate(claims):
-		if multi(left, instances):
+	# Spec 02: only compare witnesses of the same slot. Keep bare existence
+	# separate from relation endpoints, even when they share a handle.
+	witnesses: dict[tuple[tuple[str, str, str], bool], list[int]] = {}
+	for index, claim in enumerate(claims):
+		if not multi(claim, instances):
+			witnesses.setdefault((claimSlot(claim), "rel" in claim), []).append(index)
+	for indices in witnesses.values():
+		if len(indices) < 2:
 			continue
-		for other, right in enumerate(claims[index + 1:], index + 1):
-			# An existence-only assertion does not disagree with a source that states endpoints.
-			if ("rel" in left) != ("rel" in right) or claimSlot(left) != claimSlot(right):
-				continue
-			if sourceToken(observations, left) != sourceToken(observations, right) and meaning(left, instances) != meaning(right, instances) and overlaps(left, right):
+		first = meaning(claims[indices[0]], instances)
+		if all(meaning(claims[i], instances) == first for i in indices[1:]):
+			continue
+		for pos, index in enumerate(indices):
+			left = claims[index]
+			for other in indices[pos + 1:]:
+				right = claims[other]
+				if sourceToken(observations, left) == sourceToken(observations, right) or meaning(left, instances) == meaning(right, instances) or not overlaps(left, right):
+					continue
 				# NOTE: Dates of different precision where one refines the other both stand; disjoint dates conflict (spec-02).
 				values = (left.get("v"), right.get("v"))
 				if "p" in left and all(isinstance(value, str) and ".." not in value for value in values):

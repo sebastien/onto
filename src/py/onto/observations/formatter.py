@@ -233,6 +233,10 @@ def logEntries(p: ObservationPrinter, events: list[tuple[Claim, bool]], ordinals
 	current = observationDefaults(observations)
 	directiveKeys = {key for key in ("src", "at") if all(key in event for event, _ in events)}
 	grouped: set[int] = set()
+	headerFacets: dict[tuple[int, str], list[Claim]] = {}
+	for facet in observations.claims:
+		if "facet" in facet:
+			headerFacets.setdefault((facet["n"], facet["s"]), []).append(facet)
 	for claim, retract in events:
 		if id(claim) in grouped:
 			continue
@@ -250,9 +254,7 @@ def logEntries(p: ObservationPrinter, events: list[tuple[Claim, bool]], ordinals
 		facets = []
 		if claim.get("exists") and not retract:
 			# NOTE: Reconstitute a record header's existence + facets as one statement.
-			for facet in observations.claims:
-				if "facet" not in facet or facet["n"] != claim["n"] or facet["s"] != claim["s"]:
-					continue
+			for facet in headerFacets.get((claim["n"], claim["s"]), ()):
 				facetMeta = claimMeta(facet)
 				context = facetMeta.pop("ctx", None)
 				if facetMeta != {key: value for key, value in meta.items() if key not in ("valid", "ctx")}:

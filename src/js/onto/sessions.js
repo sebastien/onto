@@ -13,6 +13,7 @@
 
 import { claimSlot } from "./observations.js";
 import { commandControls } from "./commands.js";
+import { correctionValue } from "./drafts.js";
 import { PopulationPages, SessionCache } from "./paging.js";
 import { bindStage } from "./transitions.js";
 import { StoreError } from "./store/errors.js";
@@ -600,6 +601,17 @@ export class Session {
 			return [value, { set: edit.current.includes(id) ? current.filter(item => item.ref !== ref) : [...current, { ref }] }];
 		});
 		return options.map(item => ({ ...item, included: edit.current.includes(Number(item.value)) }));
+	}
+
+	/** Bind a single submitted control to the session inverse selected when editing began. */
+	formClaim(key, observed, form) {
+		if (!observed || this.edits.get(key) !== observed) throw Error("Correction observation changed");
+		const route = observed.route ?? key, plans = this.operator.bundle.catalogue.correctionForms;
+		if (!Object.hasOwn(plans, route) || (route !== key && key !== `${route}:${observed.record?.key}`))
+			throw Error("Unknown correction binding");
+		const plan = plans[route], value = correctionValue(plan, form, observed);
+		if (value === null && plan.required) return { required: true };
+		return { value, claim: this.editClaim(observed, value) };
 	}
 
 	/** Translate a form's source choice into a target claim, keeping the observation from edit time. */

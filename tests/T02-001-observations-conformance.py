@@ -56,6 +56,12 @@ def state(text: str) -> Observations:
 # -----------------------------------------------------------------------------
 
 
+def testSourceAliasArgumentOrderAndDuplicateScope():
+	assert list(load("@src b=one a=two\n@src b=one\n").sources.items()) == [("b", "one"), ("a", "two")]
+	with pytest.raises(FormatError, match="Duplicate argument 'b'"):
+		load("@src b=one a=two b=one\n")
+
+
 def testTypedReferencesOnNamedBinaryAttributesCanSupplyLaterEndpoints():
 	log = load("p:Person\nq:Person\nr: p knows q\nr.Witness x:Person\np knows x\n")
 	assert log.instances["x"]["type"] == "A/Person"
@@ -139,6 +145,19 @@ def testHistoricalConflictDetectionAndReplay(left: str, right: str, conflict: bo
 	replayed = reconcileObservations(ONTOLOGY, loadObservations(ONTOLOGY, Source("t", printed)))
 	assert semanticClaims(replayed) == semanticClaims(resolved)
 	assert formatObservations(ONTOLOGY, Source("t", printed)) == printed
+
+
+def testRepeatedHeadersKeepFacetsOnTheirOriginalStatements():
+	log = load("p:Person\nq:Person[Investor]\np[Investor]\nq\n")
+	printed = printObservationsLog(ONTOLOGY, log)
+	assert printed.count("[Investor]") == 2
+	assert observationsToJson(loadObservations(ONTOLOGY, Source("t", printed))) == observationsToJson(log)
+
+
+def testInterleavedConflictsMarkAllOverlappingWitnesses():
+	resolved = state("p:Person\nq:Person\np.Name A {src=a}\nq.Name B {src=b}\n"
+		"p.Name A {src=b}\np.Name B {src=c}\nq.Name B {src=c}\n")
+	assert [c["s"] for c in resolved.claims if c.get("conflict")] == ["p", "p", "p"]
 
 
 def testWithinSourceSupersessionUsesObservationTimeNotValidity():

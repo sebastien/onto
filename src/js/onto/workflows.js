@@ -1,11 +1,12 @@
 /** Module: workflows — versioned commands over checked snapshots and optional keyed members. */
 import { decode, errors } from "hexa/shapes.js";
+import { sourceReader } from "./changes.js";
 import { creationCommand } from "./creation.js";
 import { writeRequest } from "./requests.js";
 import { choiceList, predicate } from "./selection.js";
 import { bindOperation, bindStage, choiceArgument, stageValue, transitionReads } from "./transitions.js";
 import { decimalText, jsonEqual, valueKey } from "./values.js";
-import { decimalUnits, documentProjection, documentUpdate } from "./writing.js";
+import { checkedProjection, decimalUnits, documentPayload, documentProjection, documentUpdate } from "./writing.js";
 
 const bind = (rules, fn) => Object.fromEntries(Object.entries(rules ?? {}).map(([key, rule]) => [key, fn(rule)]));
 
@@ -44,6 +45,7 @@ function generationForm(spec) {
 
 /** Confirm a fresh record and its optional linked details once per local calendar day. */
 function confirmationForm(spec) {
+	const project = bind(spec.arguments, checkedProjection);
 	const calendar = new Intl.DateTimeFormat("sv-SE", { timeZone: spec.zone });
 	const fieldsOf = fieldProjection({ binding: spec.fields }).raw, detailsOf = fieldProjection({ binding: spec.details }).raw;
 	return before => {
@@ -54,15 +56,14 @@ function confirmationForm(spec) {
 		const details = present ? detailsOf(linked) : {};
 		const items = Object.entries(spec.labels).filter(([key]) => details[key] != null)
 			.map(([key, label]) => ({ label, value: details[key] }));
-		const state = { record, linked, fields, shared, present, mode, items };
-		const select = key => state[key];
 		const confirmedOn = record[spec.day] ?? null, today = calendar.format(new Date()), confirmedToday = confirmedOn === today;
+		const state = { record, linked, fields, shared, present, mode, items, confirmedOn, details };
+		const select = key => state[key];
 		return { version: bind(spec.version, select),
 			display: { ...fields, confirmedOn, confirmedToday, name: spec.name.map(key => record[key]).join(" ").trim(),
 				...bind(spec.display, select) },
 			edit: () => confirmedToday ? { result: "unchanged" } : {
-				name: spec.operation, args: { ...fields, confirmedOn, ...bind(spec.arguments, select),
-					...(present && { [spec.argument]: details }) },
+				name: spec.operation, args: (present ? project.linked : project.unlinked)(state),
 				present: ({ day }) => day === today || day === calendar.format(new Date()) ? {} : null,
 			} };
 	};
@@ -70,56 +71,97 @@ function confirmationForm(spec) {
 
 /** Choose the direction of a reversible transition from the fresh state. */
 function toggleForm(spec) {
+	const project = choiceArgument(spec);
 	return before => {
 		const active = stageValue(before, spec.toggle) === spec.active;
 		return { display: { [spec.flag]: active }, edit(input) {
 			if (input.kind !== (active ? spec.disable : spec.enable)) return { stale: true };
 			if (active) return { name: input.kind };
-			const args = choiceArgument(spec, input);
+			const args = project(input);
 			return args ? { name: input.kind, args } : { invalid: true };
 		} };
 	};
 }
 
+/** Select the declared effects for a fresh view. */
+function progression(spec) {
+	const when = predicate(spec.when), advance = documentProjection(spec.advance), retain = documentProjection(spec.retain);
+	return view => {
+		const advances = when(view);
+		return { advances, effects: (advances ? advance : retain).project(view) };
+	};
+}
+
 /** Change one nullable field with a required source list and a conditional stage change. */
 function scalarForm(spec) {
+	const predict = progression(spec.advance), args = checkedProjection(spec.arguments);
 	return before => {
-		const value = stageValue(before, spec.scalar) ?? null, stage = stageValue(before, spec.stage);
-		const available = stageValue(before, spec.requires).length > 0, advances = stage === spec.advance.from;
+		const value = stageValue(before, spec.scalar) ?? null, { advances, effects } = predict(before.view);
+		const available = stageValue(before, spec.requires).length > 0;
 		return { display: { [spec.field]: value ?? spec.empty, [spec.flag]: available, advances }, edit(input) {
 			if (!available) return { blocked: true };
 			if (input[spec.field] === value) return { result: "unchanged" };
-			return { name: spec.operation, args: { [spec.field]: input[spec.field], status: advances ? spec.advance.to : stage } };
+			return { name: spec.operation, args: args({ input, effects }) };
 		} };
 	};
 }
 
+/** Materialize only declared assignments, preserving unedited siblings in open documents. */
+function documentDraft(binding) {
+	const writer = documentUpdate(binding);
+	return { project: writer.project, write(edits, base = {}) {
+		const result = structuredClone(base);
+		writer.apply(result, edits, writer.project(base));
+		return result;
+	} };
+}
+
+/** Bind the edited section and its enclosing replacement to one command. */
+function sectionCommand(spec) {
+	const envelope = documentDraft(spec.envelope), args = checkedProjection(spec.arguments);
+	return { project: envelope.project, prepare(section, source) {
+		return { name: spec.operation, args: args({ section, document: envelope.write({ section }, source) }) };
+	} };
+}
+
 /** Merge only changed fields into a section, retaining an existing choice outside tenant defaults. */
 function configuredForm(spec, versionReads) {
+	const envelope = sectionCommand(spec);
 	const valid = predicate(spec.settings), flags = bind(spec.flags, predicate), fields = fieldProjection(spec);
 	const requirements = spec.requirements.map(rule => ({ ...rule, when: predicate(rule.when) }));
 	return (before, { settings }) => {
 		if (!valid(settings)) return;
-		const document = stageValue(before, spec.document), current = document[spec.section], draft = fields.raw(current);
+		const document = stageValue(before, spec.document), current = envelope.project(document).section, draft = fields.raw(current);
 		const allowed = stageValue(settings, spec.configured);
 		const choices = spec.options.filter(option => !allowed || allowed.includes(option) || option === draft[spec.field]);
 		if (!choices.length) return;
 		const state = bind(flags, test => test(document));
 		return { version: [versionReads.map(key => before[key]), choices], display: { ...draft, ...state, choices }, edit(input) {
 			if (!choices.includes(input[spec.field])) return { invalid: true };
-			const next = { ...current };
-			for (const key of Object.keys(draft))
-				if (Object.hasOwn(input, key) && input[key] !== draft[key]) next[key] = input[key];
-			if (requirements.some(rule => rule.when({ ...draft, ...input, ...state }) && rule.fields.some(key => !next[key])))
+			const edits = Object.fromEntries(Object.keys(draft).filter(key =>
+				Object.hasOwn(input, key) && input[key] !== draft[key]).map(key => [key, input[key]]));
+			const next = fields.write(edits, current), projected = fields.raw(next);
+			if (requirements.some(rule => rule.when({ ...projected, ...state }) && rule.fields.some(key => !projected[key])))
 				return { invalid: true };
 			if (jsonEqual(next, current)) return { result: "unchanged" };
-			return { name: spec.operation, args: { [spec.field]: next[spec.field], data: { ...document, [spec.section]: next } } };
+			return envelope.prepare(next, document);
 		} };
+	};
+}
+
+/** Normalize only declared text arguments before projecting the closed command. */
+function formArguments(spec) {
+	const project = checkedProjection(spec.arguments);
+	return input => {
+		const normalized = { ...input };
+		for (const key of spec.trim) normalized[key] = input[key]?.trim() ?? null;
+		return project(normalized);
 	};
 }
 
 /** Project the choices once and validate each submitted reference against that same snapshot. */
 function selectionForm(spec) {
+	const args = formArguments(spec);
 	const lists = bind(spec.choices, choiceList), required = spec.required, active = predicate(required.filter);
 	return async (before, { keys }) => {
 		const members = new Set(stageValue(before, required.rows).filter(active).map(row => stageValue(row, required.key)));
@@ -137,14 +179,14 @@ function selectionForm(spec) {
 				if (!allowed[list].has(input[key])) return { blocked: true };
 			for (const [key, list] of Object.entries(spec.subsets))
 				if (input[key].some(id => !allowed[list].has(id))) return { blocked: true };
-			return { name: spec.operation, args: Object.fromEntries(spec.fields.map(key =>
-				[key, spec.trim.includes(key) ? input[key].trim() : input[key]])) };
+			return { name: spec.operation, args: args(input) };
 		} };
 	};
 }
 
 /** Dispatch a checked action using one unambiguous choice and its private source values. */
 function choiceForm(spec, operations) {
+	const args = checkedProjection(spec.arguments);
 	const choices = choiceList(spec.choices, { allowRepeated: true }), duplicate = predicate(spec.duplicate);
 	return async (before, { keys }) => {
 		const rows = await choices(keys, null, before);
@@ -155,14 +197,14 @@ function choiceForm(spec, operations) {
 			if (matches.length !== 1) return { blocked: true };
 			const name = input[spec.dispatch], prior = stageValue(before, operations[name].insert.list);
 			if (prior.some(row => duplicate({ input, row }))) return { stale: true };
-			return { name, args: bind(spec.args, key => matches[0][key]) };
+			return { name, args: args(matches[0]) };
 		} };
 	};
 }
 
 /** Edit a member identified by both variant and source key. Only the selected variant supplies operations. */
 function variantForm(spec) {
-	const { members, key, identity, args } = spec, fields = Object.values(args);
+	const { members, key, fields } = spec, project = bind(spec.arguments, checkedProjection);
 	const choices = choiceList(spec.choices), active = predicate(spec.active);
 	const variants = bind(spec.variants, variant => ({
 		...variant, valid: predicate(variant.valid), ...fieldProjection(variant),
@@ -185,12 +227,12 @@ function variantForm(spec) {
 			if (id !== null && !current?.editable) return { blocked: true };
 			// Conflicts use the exact displayed draft, including decimal spelling.
 			if (current && !jsonEqual(was, draft(current))) return { result: "conflict" };
-			if (value === null) return { name: variant.actions.delete, args: { [identity]: id } };
-			const next = draft(value), expected = variant.project(next);
+			if (value === null) return { name: variant.actions.delete, args: project.delete(current) };
+			const next = variant.write(variant.raw(draft(value))), expected = variant.project(next);
 			const matches = row => variant.equal(expected, variant.project(draft(row)));
 			if (current && matches(current)) return { result: "unchanged" };
-			return { name: current ? variant.actions.update : variant.actions.create,
-				args: { [identity]: id, ...bind(args, field => next[field]) },
+			const action = current ? "update" : "create";
+			return { name: variant.actions[action], args: project[action]({ current: current ?? null, value: next }),
 				present(result) {
 					const saved = result[spec.result];
 					return active(saved) && valid(variant, draft(saved)) && matches(saved) ? {} : null;
@@ -202,7 +244,7 @@ function variantForm(spec) {
 /** Insert only after qualifying every assigned member and excluding duplicate drafts. */
 function assignedForm(spec, operation) {
 	const { assigned, preservePeers } = spec, check = bindStage(assigned.stage), duplicate = predicate(spec.duplicate);
-	const project = row => Object.fromEntries(spec.fields.map(key => [key, row[key]]));
+	const project = formArguments(spec);
 	return async (before, { keys, readStage }) => {
 		const readMembers = () => Promise.all(keys[assigned.ids].map(async id => {
 			const snapshot = {};
@@ -217,9 +259,11 @@ function assignedForm(spec, operation) {
 		});
 		return { display: {}, version, edit(input) {
 			const args = project(input);
-			for (const key of spec.trim) args[key] = args[key]?.trim() ?? null;
-			if (stageValue(before, operation.insert.list).some(row => duplicate({ keys, row }) &&
-				jsonEqual(project(stageValue(row, spec.item)), args))) return { stale: true };
+			if (stageValue(before, operation.insert.list).some(row => {
+				if (!duplicate({ keys, row })) return false;
+				const item = stageValue(row, spec.item);
+				return Object.keys(args).every(key => jsonEqual(item[key], args[key]));
+			})) return { stale: true };
 			return { name: spec.operation, args, async present(result) {
 				return !preservePeers || jsonEqual(peers(members), peers(await readMembers())) ? result : null;
 			} };
@@ -229,31 +273,35 @@ function assignedForm(spec, operation) {
 
 /** Compare exactly the displayed fields and derive read-back arguments from eligible edits. */
 function draftForm(spec) {
+	const args = checkedProjection(spec.arguments);
 	const eligible = predicate(spec.eligible), valid = spec.valid && predicate(spec.valid);
-	const extra = spec.extra?.fields ?? [], include = spec.extra && predicate(spec.extra.when);
-	const effects = (spec.effects ?? []).map(rule => ({ ...rule, when: predicate(rule.when), allow: predicate(rule.allow) }));
-	const pick = (row, fields) => Object.fromEntries(fields.map(key => [key, row[key]]));
-	const expanded = [...spec.fields, ...extra];
+	const compact = documentDraft(spec.binding), expanded = spec.extra ? documentDraft(spec.extra.binding) : compact;
+	const include = spec.extra && predicate(spec.extra.when), extra = spec.extra?.discriminator;
+	const predict = spec.prediction && documentProjection(spec.prediction).project;
+	const effects = (spec.effects ?? []).map(rule => ({ when: predicate(rule.when), allow: predicate(rule.allow),
+		predict: documentProjection(rule.prediction).project }));
 	return before => {
 		const row = stageValue(before, spec.row);
 		if (!eligible(row)) return;
 		const available = include?.(row);
-		return { display: pick(row, available ? expanded : spec.fields), edit({ was, value }) {
-			const full = extra.length && Object.hasOwn(was, extra[0]);
-			if (extra.length && (full !== Object.hasOwn(value, extra[0]) || full && !available) || valid && !valid(value))
+		return { display: (available ? expanded : compact).project(row), edit({ was, value }) {
+			const full = extra && Object.hasOwn(was, extra);
+			if (extra && (full !== Object.hasOwn(value, extra) || full && !available) || valid && !valid(value))
 				return { invalid: true };
-			const args = { ...pick(row, extra), ...value, ...bind(spec.defaults, key => row[key]) };
+			const writer = full ? expanded : compact;
+			const fields = writer.write(value, expanded.project(row));
+			let prediction = predict ? predict(row) : {};
 			for (const rule of effects) {
 				if (!rule.when(value)) continue;
 				if (!rule.allow(row)) return { blocked: true };
-				Object.assign(args, rule.set, bind(rule.copy, key => value[key]));
+				prediction = rule.predict(value);
 			}
-			const fields = full ? expanded : spec.fields, current = pick(row, fields);
+			const current = writer.project(row);
 			const details = { [spec.result]: current };
 			if (!jsonEqual(current, was)) return { result: "conflict", ...details };
 			if (jsonEqual(current, value)) return { result: "unchanged", ...details };
-			return { name: spec.operation, args, rejected: details,
-				present: (_, saved) => ({ [spec.result]: pick(stageValue(saved, spec.row), fields) }) };
+			return { name: spec.operation, args: args({ fields, prediction }), rejected: details,
+				present: (_, saved) => ({ [spec.result]: writer.project(stageValue(saved, spec.row)) }) };
 		} };
 	};
 }
@@ -305,7 +353,12 @@ function dateForm(spec) {
 	const { detail, optional, order: [start, end] } = spec;
 	const when = predicate(detail.when), required = predicate(detail.required);
 	const datesOf = fieldProjection({ binding: spec.dates }).raw;
-	const header = fieldProjection({ binding: detail.fields }).raw, item = fieldProjection({ binding: detail.items }).raw;
+	const args = checkedProjection(spec.arguments), preparedArgs = checkedProjection(detail.arguments);
+	const replacement = binding => {
+		const fields = fieldProjection({ binding });
+		return row => fields.write(fields.raw(row));
+	};
+	const header = replacement(detail.fields), item = replacement(detail.items), note = replacement(detail.narrative);
 	const datesAt = snapshot => datesOf(stageValue(snapshot, spec.row));
 	const version = snapshot => [snapshot.view, snapshot[detail.read] ?? null];
 	return async (snapshot, { keys, tests, settings, prepare }) => {
@@ -326,7 +379,8 @@ function dateForm(spec) {
 			...(snapshot[detail.read] && !prepared && { unavailable: detail.unavailable }) };
 		return { display, version: prepared ? version(snapshot) : [snapshot.view, null],
 			refresh: async (after, digest) => ({ dates: datesAt(after), version: await digest(version(after)) }),
-			edit({ version, field, value: date }) {
+			edit(input) {
+				const { version, field, value: date } = input;
 				if (!editable.includes(field)) return { blocked: true };
 				if (field === optional.field) {
 					const delta = date && Number(date.slice(0, 4)) - new Date().getUTCFullYear();
@@ -335,30 +389,30 @@ function dateForm(spec) {
 				if (field === start && dates[end] && date > dates[end] || field === end && dates[start] && date < dates[start])
 					return { invalid: true };
 				if (dates[field] === date) return { result: "unchanged", dates, version };
-				if (!prepared) return { name: field, args: { date } };
-				return { name: detail.operation, args: { date, ...header(row),
-					note: { ...detail.defaults, ...stageValue(snapshot, detail.note) }, clients: stageValue(snapshot, detail.rows).map(item) } };
+				if (!prepared) return { name: field, args: args(input) };
+				return { name: detail.operation, args: preparedArgs({ input, header: header(row),
+					narrative: note(stageValue(snapshot, detail.note)), items: stageValue(snapshot, detail.rows).map(item) }) };
 			} };
 	};
 }
 
 /** Merge submitted plain text into a mirrored section without re-encoding stored markup. */
 function textForm(spec, conversions) {
-	const { fields, section, document, operation } = spec, format = conversions[spec.format];
-	const project = row => Object.fromEntries(fields.map(({ key }) => [key, row[key] ?? null]));
+	const { fields, document } = spec, format = conversions[spec.format], envelope = sectionCommand(spec);
+	const { raw: project, write } = fieldProjection(spec);
 	return before => {
-		const source = before[document], current = project(source[section]), exists = stageValue(before, spec.exists);
+		const source = before[document], current = project(envelope.project(source).section), exists = stageValue(before, spec.exists);
 		if (exists && !jsonEqual(current, project(stageValue(before, spec.mirror)))) return;
 		const display = { fields: fields.map(field => ({ ...field, value: current[field.key] })) };
 		return { display, edit(input) {
-			const next = { ...current };
-			for (const [key, value] of Object.entries(input.fields)) {
+			const patch = Object.fromEntries(Object.entries(input.fields).map(([key, value]) => {
 				const text = value?.trim();
-				next[key] = text ? format(text) : null;
-			}
+				return [key, text ? format(text) : null];
+			}));
+			const next = write(patch, current);
 			if (fields.some(field => field.required && !next[field.key])) return { invalid: true };
 			if (exists && jsonEqual(current, next)) return { result: "unchanged" };
-			return { name: operation, args: { [spec.argument]: next, [document]: { ...source, [section]: next } } };
+			return envelope.prepare(next, source);
 		} };
 	};
 }
@@ -366,22 +420,23 @@ function textForm(spec, conversions) {
 /** Replace a generated document with a single file or restore the generated version. */
 function replacementForm(spec) {
 	const customFile = predicate(spec.custom), generated = predicate(spec.generated);
-	const valid = spec.entries && predicate(spec.entries.valid), advance = spec.advance && predicate(spec.advance.when);
+	const valid = spec.entries && predicate(spec.entries.valid), predict = spec.advance && progression(spec.advance);
 	return before => {
 		const row = stageValue(before, spec.replacement), custom = customFile(row);
 		if (!custom && !generated(row)) return;
 		if (valid && !Object.values(stageValue(row, spec.entries.path)).every(valid)) return;
-		const advancesOnUpload = !!advance && advance(before.view);
+		const { advances: advancesOnUpload, effects } = predict ? predict(before.view) : { advances: false, effects: {} };
 		return { display: { custom, advancesOnUpload }, edit({ file }) {
 			if (file === undefined) return custom ? { name: "remove" } : { result: "unchanged" };
 			if (!(file instanceof File)) return { invalid: true };
-			return { name: "upload", args: advance ? { status: advancesOnUpload ? spec.advance.value : row[spec.advance.field] } : {} };
+			return { name: "upload", args: effects };
 		} };
 	};
 }
 
 /** Named directory entries: deduplicate normalized names and remove only unused, versioned rows. */
 function directoryForm(spec, target, conversions) {
+	const project = bind(spec.arguments, checkedProjection);
 	const visible = predicate(spec.visible), unused = bindStage(spec.unused), normalize = conversions[spec.normalize];
 	const { name } = spec;
 	return (before, { keys, readStage }) => {
@@ -391,12 +446,12 @@ function directoryForm(spec, target, conversions) {
 			if (input.kind === "create") {
 				const value = normalize(input[name]);
 				if (rows.some(row => normalize(row[name]).toLowerCase() === value.toLowerCase())) return { stale: true };
-				return { name: input.kind, args: { ...input, [name]: value } };
+				return { name: input.kind, args: project.create({ input, normalized: value }) };
 			}
 			const entry = entries.find(row => row.id === input.id);
 			if (!entry) return { missing: true };
 			if (entry.version !== input.version) return { stale: true };
-			const args = { [target.id]: entry.id };
+			const args = project.remove(entry);
 			try { await unused({}, { ...keys, ...args }, readStage); }
 			catch (error) {
 				if (error instanceof Response) throw error;
@@ -409,12 +464,14 @@ function directoryForm(spec, target, conversions) {
 
 /** Principal-scoped list with whole-row removal and single-field optimistic edits. */
 function listForm(spec, target) {
+	const project = bind(spec.arguments, checkedProjection);
 	const visible = predicate(spec.visible), active = predicate(spec.active), editable = predicate(spec.editable);
-	const reader = documentProjection(spec.list), fields = Object.keys(spec.list.paths);
+	const reader = documentDraft(spec.list), fields = Object.keys(spec.list.paths);
 	const { trim, limits, range: [start, end] } = spec.create;
 	return (before, { keys }) => {
 		const rows = stageValue(before, target.rows), display = rows.filter(row => visible({ keys, row }));
-		return { display, edit({ kind, id, fields: draft, field, was, value }) {
+		return { display, edit(input) {
+			const { kind, id, fields: draft, field, was, value } = input;
 			if (kind && !rows.every(row => active({ keys, row }))) return { blocked: true };
 			if (kind === "create") {
 				if (draft[end] != null && draft[end] < draft[start] ||
@@ -422,23 +479,26 @@ function listForm(spec, target) {
 				const args = reader.project(draft);
 				for (const key of trim) args[key] = args[key]?.trim() ?? null;
 				if (rows.some(row => fields.every(key => row[key] === args[key]))) return { stale: true };
-				return { name: kind, args };
+				return { name: kind, args: reader.write(args) };
 			}
 			const current = display.find(row => stageValue(row, target.key) === id);
 			if (kind === "remove") return current && jsonEqual(current, was)
-				? { name: kind, args: { [target.id]: id } } : { stale: true };
+				? { name: kind, args: project.remove(current) } : { stale: true };
 			if (!current || !editable(current)) return { blocked: true };
 			if (current[field] !== was) return { result: "conflict" };
 			if (was === value) return { result: "unchanged" };
-			return { name: field, args: { [target.id]: id, ...reader.project(current), [field]: value } };
+			return { name: field, args: project[field]({ row: current, input }) };
 		} };
 	};
 }
 
 /** Diff ordered [link, record] pairs and verify both sides of changed relationships. */
 function deltaForm(spec) {
-	const { foreign, index, related, rollup } = spec;
-	const { project } = documentProjection(spec.delta), choices = choiceList(spec.choices);
+	const args = checkedProjection(spec.arguments);
+	const { foreign, index, related, rollup, key } = spec;
+	const actions = bind(spec.actions, rule => ({ ...rule, request: checkedProjection(rule.request), confirm: predicate(rule.confirm),
+		reverse: rule.reverse && bind(rule.reverse, predicate) }));
+	const { project, write } = documentDraft(spec.delta), choices = choiceList(spec.choices);
 	const restricted = predicate(spec.restricted), active = predicate(related.active), load = bindStage(related.stage);
 	const fixed = Object.entries(spec.fixed);
 	return async (snapshot, { keys, readStage }) => {
@@ -453,54 +513,60 @@ function deltaForm(spec) {
 				others: links.filter(row => row.id !== parent.id).map(valueKey).sort() };
 		}
 		return { display: { [spec.flag]: locked, members }, version: [parent, rows], async edit(input) {
-			const chosen = new Map(input.members.map(row => [row[foreign], row]));
+			const chosen = new Map(input.members.map(row => [row[foreign], write(row)]));
 			if (chosen.size !== input.members.length) return { invalid: true };
-			const updates = [], additions = new Map(), removed = rows.filter(([link]) => !chosen.has(link[foreign]));
-			let next = Math.max(-1, ...rows.map(([link]) => link[index])) + 1;
+			const changes = new Map(), batches = bind(actions, () => []);
+			function change(id, action, source) {
+				const rule = actions[action];
+				batches[action].push(rule.request(source));
+				changes.set(id, { rule, source });
+			}
+			let next = Math.max(spec.firstIndex - 1, ...rows.map(([link]) => link[index])) + 1;
 			for (const [id, row] of chosen) {
 				const link = pairs.get(id)?.[0];
 				if (locked && fixed.some(([key, initial]) => row[key] !== (link?.[key] ?? initial))) return { invalid: true };
-				if (!link) additions.set(id, { ...row, [index]: next++ });
-				else if (!jsonEqual(project(link), row)) {
-					const { [foreign]: identity, ...fields } = row;
-					updates.push({ id: link.id, ...fields });
-				}
+				if (!link) change(id, "create", { member: row, index: next++ });
+				else if (!jsonEqual(project(link), row)) change(id, "update", { member: row, link });
 			}
-			const ids = [...additions.keys(), ...removed.map(([link]) => link[foreign])];
-			if (!updates.length && !ids.length) return { result: "unchanged" };
+			for (const [id, [link]] of pairs) if (!chosen.has(id)) change(id, "remove", { link });
+			if (!changes.size) return { result: "unchanged" };
+			const ids = [...changes.keys()].filter(id => changes.get(id).rule.reverse);
 			const before = new Map(await Promise.all(ids.map(async id => [id, await inspect(id)])));
 			for (const [id, row] of before)
-				if (chosen.has(id) ? row.count || !active(row.record) : row.count !== 1) return { blocked: true };
+				if (!changes.get(id).rule.reverse.before(row)) return { blocked: true };
 			let status = parent[rollup.field] ?? null;
 			if (locked && chosen.size && !rollup.retain.includes(status)) {
 				const values = [...chosen.keys()].map(id => (pairs.get(id)?.[1] ?? before.get(id).record)[rollup.source]);
 				const rule = rollup.rules.find(test => test.any ? values.some(v => test.any.includes(v)) : values.every(v => test.all.includes(v)));
 				if (rule) status = rule.value;
 			}
-			const args = { updates, additions: [...additions.values()], removals: removed.map(([link]) => link.id), status };
-			return { name: spec.operation, args, async present(_, saved) {
+			return { name: spec.operation, args: args({ batches, status }), async present(_, saved) {
 				const result = stageValue(saved, spec.choices.rows);
 				if (result.length !== chosen.size) return null;
+				const byClient = new Map(result.map(([link]) => [link[foreign], link]));
+				for (const [id, { rule, source }] of changes)
+					if (!rule.confirm({ source, saved: byClient.get(id) ?? null })) return null;
 				for (const [link, record] of result) {
 					const old = pairs.get(record.id), wanted = chosen.get(record.id);
 					if (!wanted || !jsonEqual(project(link), wanted)) return null;
 					if (old) {
-						if (!jsonEqual([link, record], [{ ...old[0], ...wanted }, old[1]])) return null;
-					} else if (link[index] !== additions.get(record.id)[index] ||
-						record[rollup.source] !== before.get(record.id).record[rollup.source] || rows.some(([prior]) => prior.id === link.id)) return null;
+						if (!jsonEqual([link, record], [write(wanted, old[0]), old[1]])) return null;
+					} else if (record[rollup.source] !== before.get(record.id).record[rollup.source] ||
+						rows.some(([prior]) => prior[key] === link[key])) return null;
 				}
 				const confirmed = await Promise.all(ids.map(inspect));
-				return confirmed.every((row, i) => jsonEqual(row, { ...before.get(ids[i]), count: Number(chosen.has(ids[i])) })) ? {} : null;
+				return ids.every((id, i) => changes.get(id).rule.reverse.confirm({ before: before.get(id), saved: confirmed[i] })) ? {} : null;
 			} };
 		} };
 	};
 }
 
 /** Create for one eligible, unoccupied member and predict conditional parent changes. */
-function memberForm(spec, operation) {
+function memberForm(spec) {
 	const { membership, occupied, parent, input } = spec;
 	const choices = choiceList(spec.choices), active = predicate(membership.filter);
 	const when = predicate(parent.when), unless = predicate(parent.unless);
+	const entity = documentDraft(parent.binding), args = checkedProjection(spec.arguments);
 	return async (before, { keys }) => {
 		const members = new Map(stageValue(before, membership.rows).filter(active).map(row => {
 			const member = stageValue(row, membership.item);
@@ -516,15 +582,15 @@ function memberForm(spec, operation) {
 			if (taken.has(id)) return { stale: true };
 			if (!available.some(row => row.id === id)) return { invalid: true };
 			const context = { parent: stageValue(before, parent.row), member: members.get(id) };
-			const expected = when(context) && !unless(context) ? { ...context.parent, ...parent.set } : context.parent;
-			return { name: spec.operation, args: { [input]: id, [operation.copies.members]: [id], count: rows.length + 1,
-				[parent.argument]: expected, ...spec.constants } };
+			const expected = when(context) && !unless(context) ? entity.write(parent.set, context.parent) : context.parent;
+			return { name: spec.operation, args: args({ member: context.member, count: rows.length + 1, parent: expected }) };
 		} };
 	};
 }
 
 /** Authorize each action from the same collection or member choices shown for it. */
-function actionForm({ actions, fields }, target) {
+function actionForm({ actions, fields, arguments: projections }, target) {
+	const project = bind(projections, checkedProjection);
 	return (before, { tests }) => {
 		const rows = stageValue(before, target.rows), display = {};
 		const choices = bind(actions, rule => {
@@ -537,7 +603,7 @@ function actionForm({ actions, fields }, target) {
 		});
 		return { display, edit(input) {
 			const name = input.kind, field = actions[name].field ?? target.id;
-			return choices[name].has(input[field]) ? { name, args: { [field]: input[field] } } : { blocked: true };
+			return choices[name].has(input[field]) ? { name, args: project[name](input) } : { blocked: true };
 		} };
 	};
 }
@@ -546,17 +612,17 @@ function actionForm({ actions, fields }, target) {
 function attachmentForm(spec, target) {
 	const choices = choiceList(spec.choices), valid = predicate(spec.metadata);
 	const { detail } = spec, include = predicate(detail.when);
+	const selected = checkedProjection(spec.selection), withDetail = checkedProjection(detail.enabled), plain = checkedProjection(detail.disabled);
 	const types = Object.entries(spec.types).map(([value, label]) => ({ value, label }));
 	return async (before, { keys }) => {
 		const rows = await choices(keys, null, before), enabled = include(before);
 		return { display: { [spec.collection]: rows, types, [detail.flag]: enabled }, edit(input, fields) {
 			const id = input[target.id];
 			if (id != null) return rows.some(row => row.id === id)
-				? { name: spec.remove, args: { [target.id]: id } } : { missing: true };
+				? { name: spec.remove, args: selected(fields) } : { missing: true };
 			if (!(input.file instanceof File) || !valid(fields)) return { invalid: true };
 			const caption = fields[detail.caption]?.trim() || spec.types[fields.type];
-			return { name: spec.upload, args: { type: fields.type, ...fields.file,
-				...bind(detail.set, value => enabled ? value : null), [detail.caption]: enabled ? caption : null } };
+			return { name: spec.upload, args: (enabled ? withDetail : plain)({ type: fields.type, file: fields.file, caption }) };
 		} };
 	};
 }
@@ -564,6 +630,7 @@ function attachmentForm(spec, target) {
 /** Merge a sparse draft with the fresh record, or qualify a new member of a complete list. */
 function recordForm(spec, operation) {
 	const { reference, duplicate, verify } = spec, fields = fieldProjection(spec);
+	const project = reference && checkedProjection(spec.arguments), predict = verify && checkedProjection(verify.expected);
 	const valid = predicate(spec.valid), eligible = spec.eligible && predicate(spec.eligible);
 	const choices = reference && choiceList(reference.choices);
 	return async (before, { keys }) => {
@@ -576,13 +643,13 @@ function recordForm(spec, operation) {
 		const version = spec.version?.map(path => stageValue(before, path));
 		return { display, version, edit(input) {
 			if (spec.remove && input.kind === spec.remove) return { name: spec.remove, args: {} };
-			const next = { ...fields.fill(current), ...input.fields };
+			const next = fields.write(input.fields, fields.write(fields.fill(current)));
 			if (!valid(next) || Object.entries(spec.retain).some(([field, list]) =>
 				next[field] !== current[field] && !spec.options[list].includes(next[field]))) return { invalid: true };
 			if (row) return fields.equal(next, current) ? { result: "unchanged" } : { name: spec.operation, args: next };
-			const id = input[reference.input];
-			if (!candidates.some(item => item.id === id)) return { invalid: true };
-			const args = { ...next, [reference.key]: id, count: stageValue(before, spec.count) + 1 };
+			const selected = candidates.find(item => item.id === input[reference.input]);
+			if (!selected) return { invalid: true };
+			const args = project({ fields: next, input, selected, count: stageValue(before, spec.count) + 1 });
 			const peers = stageValue(before, operation.insert.list);
 			if (peers.some(peer => {
 				const other = stageValue(peer, duplicate.item), number = duplicate.number;
@@ -590,7 +657,7 @@ function recordForm(spec, operation) {
 					(next[number] !== null ? other[number] === next[number] : fields.equal(fields.fill(other), next));
 			})) return { stale: true };
 			return { name: spec.operation, args, present(result) {
-				const expected = { ...next, ...verify.constants, ...bind(verify.copy, path => stageValue({ result, args, keys }, path)) };
+				const expected = predict({ result, args, keys });
 				return verify.rows.every(key => fields.exact(result[key], expected)) ? { [verify.result]: result[verify.result] } : null;
 			} };
 		} };
@@ -601,26 +668,28 @@ function recordForm(spec, operation) {
 function filingForm(spec, conversions) {
 	// Repeated candidates remain visible, but a submitted identity must resolve exactly once.
 	const filing = spec.filing, choices = spec.choices && choiceList(spec.choices, { allowRepeated: true });
+	const parent = checkedProjection(filing.parent), member = filing.member && checkedProjection(filing.member);
+	const args = checkedProjection(spec.arguments);
 	const derive = bind(spec.derive, ([name, ...fields]) => input => conversions[name](...fields.map(key => input[key])));
 	return async (before, { keys }) => {
 		const rows = choices && await choices(keys, null, before);
 		const display = rows ? { [filing.choices]: rows.map(({ id, label }) => ({ id, name: label })) } : {};
 		return { version: stageValue(before, spec.version), display, edit(input) {
-			const refs = [{ key: filing.key, value: keys[filing.source] }];
+			const refs = [parent(keys)];
 			if (rows) {
 				const ids = input[filing.list];
 				if (new Set(ids).size !== ids.length || ids.some(id => rows.filter(row => row.id === id).length !== 1))
 					return { invalid: true };
-				refs.push(...ids.map(value => ({ key: filing.member, value })));
+				refs.push(...ids.map(member));
 			}
-			return { name: spec.operation, args: { ...Object.fromEntries(spec.fields.map(key => [key, input[key]])),
-				...spec.constants, ...bind(derive, fn => fn(input)), [filing.target]: refs } };
+			return { name: spec.operation, args: args({ input, derived: bind(derive, fn => fn(input)), refs }) };
 		} };
 	};
 }
 
 /** Bind a private operation catalogue. The projection supplies display data and converted arguments only. */
 export function workflow(plan, project, conversions = {}) {
+	const source = sourceReader(plan.sourceBinding, plan.sourceRecords);
 	const versionReads = [plan.initial, ...plan.relatedStages ?? []].flatMap(stage => stage.reads);
 	const checks = Object.entries(plan.form?.verify ?? {});
 	const verifyDetail = checks.length ? (saved, args) => checks.every(([path, [name, key]]) =>
@@ -632,15 +701,16 @@ export function workflow(plan, project, conversions = {}) {
 	else if (plan.form?.scalar) project = scalarForm(plan.form);
 	else if (plan.form?.configured) project = configuredForm(plan.form, versionReads);
 	else if (plan.form?.dates) project = dateForm(plan.form);
-	else if (plan.form?.section) project = textForm(plan.form, conversions);
+	else if (plan.form?.envelope) project = textForm(plan.form, conversions);
 	else if (plan.form?.replacement) project = replacementForm(plan.form);
 	else if (plan.form?.directory) project = directoryForm(plan.form, plan.target, conversions);
 	else if (plan.form?.list && plan.form.create) project = listForm(plan.form, plan.target);
 	else if (plan.form?.dispatch) project = choiceForm(plan.form, plan.operations);
 	else if (plan.form?.delta) project = deltaForm(plan.form);
-	else if (plan.form?.membership) project = memberForm(plan.form, plan.operations[plan.form.operation]);
+	else if (plan.form?.membership) project = memberForm(plan.form);
 	else if (plan.form?.actions) project = actionForm(plan.form, plan.target);
 	else if (plan.form?.upload) project = attachmentForm(plan.form, plan.target);
+	else if (plan.form?.row) project = draftForm(plan.form);
 	else if (plan.form?.binding) project = recordForm(plan.form, plan.operations[plan.form.operation]);
 	else if (plan.form?.count) {
 		const { operation, count } = plan.form, { list } = plan.operations[operation].insert;
@@ -648,7 +718,6 @@ export function workflow(plan, project, conversions = {}) {
 	}
 	else if (plan.form?.filing) project = filingForm(plan.form, conversions);
 	else if (plan.form?.links) project = linkForm(plan.form, versionReads);
-	else if (plan.form?.row) project = draftForm(plan.form);
 	else if (plan.form?.assigned) project = assignedForm(plan.form, plan.operations[plan.form.operation]);
 	else if (plan.form) project = plan.form.variants ? variantForm(plan.form) : selectionForm(plan.form);
 	if (!project) throw Error("Missing workflow projection");
@@ -657,7 +726,7 @@ export function workflow(plan, project, conversions = {}) {
 	const tests = bind(plan.tests, predicate), each = bind(plan.each, predicate);
 	const operations = new Map(Object.entries(plan.operations).map(([key, op]) =>
 		[key, { op, run: op.effect === "create" ? creationCommand(op, {}, verifyDetail) : bindOperation(op),
-			check: op.prepare && bindStage(op.prepare) }]));
+			dispatch: checkedProjection(op.dispatch), check: op.prepare && bindStage(op.prepare) }]));
 	const shape = decode(plan.input);
 	const implicit = plan.target?.implicit && predicate(plan.target.implicit);
 	const eligible = plan.target?.eligible && predicate(plan.target.eligible);
@@ -673,13 +742,14 @@ export function workflow(plan, project, conversions = {}) {
 	}
 	const versioned = plan.versioned !== false;
 	const versionKey = plan.versionKey ?? "version", writeCheck = plan.writeCheck && bindStage(plan.writeCheck);
-	return { limit: plan.limit, multipart: !!plan.multipart, settings: !!plan.settings, implicitDeal: !!plan.implicitDeal,
-		company: plan.company !== false, secondKey: plan.secondKey ?? "dealId", postOnly: !!plan.postOnly,
+	return { limit: plan.limit, multipart: !!plan.multipart, settings: !!plan.settings, route: plan.route,
+		company: plan.company !== false, postOnly: !!plan.postOnly,
 		async prepare(input, keys, readJson, digest, settings, readBytes) {
-			const read = transitionReads({ reads: plan.reads }, readJson);
+			const read = transitionReads({ reads: plan.reads, projectReads: plan.projectReads }, readJson);
 			async function load(args) {
 				const snapshot = {};
 				await initial(snapshot, args, read);
+				if (source) await source(snapshot[plan.sourceRead]);
 				if (input !== null && writeCheck) await writeCheck(snapshot, args, read);
 				for (const stage of stages) await stage(snapshot, args, read);
 				for (const [path, valid] of Object.entries(each))
@@ -706,8 +776,8 @@ export function workflow(plan, project, conversions = {}) {
 			if (versioned && input[versionKey] !== version) return plan.conflict ? { result: "conflict" } : { stale: true };
 			const edit = await options.edit(input, fields);
 			if (!edit.name) return edit;
-			const { op, run, check } = operations.get(edit.name);
-			const args = { ...edit.args, ...keys, ...bind(op.copy, path => stageValue(before, path)) };
+			const { op, run, check, dispatch } = operations.get(edit.name);
+			const args = dispatch({ edit: edit.args ?? {}, keys, before });
 			select(before, args, op.target);
 			if (check) {
 				try {
@@ -731,12 +801,6 @@ export function workflow(plan, project, conversions = {}) {
 				if (op.preserve.includes("full")) Object.assign(saved, await read(["full"], values));
 				return saved;
 			}, (name, values) => readBytes(writeRequest(plan.reads[name], values)));
-			if (op.multipart) {
-				const form = new FormData();
-				form.set("metadata", JSON.stringify(change.request.body));
-				form.set("file", input.file);
-				change.request.body = form;
-			}
 			return { request: change.request, identity: !!(op.insert?.replyPath || op.identity),
 				async reconcile(status, reply) {
 					if (status >= 400 && status < 500) return { result: status === 409 && (plan.conflict || op.conflict) ? "conflict" : "rejected",
@@ -763,7 +827,7 @@ export function workflow(plan, project, conversions = {}) {
 
 /** Keep wire spellings in the draft. Normalize only the declared comparison fields. */
 function fieldProjection({ binding, decimals }) {
-	const reader = documentProjection(binding), keys = Object.keys(binding.paths);
+	const reader = documentDraft(binding), keys = Object.keys(binding.paths);
 	const fill = row => Object.fromEntries(keys.map(key => [key, row[key] ?? null]));
 	const raw = row => fill(reader.project(row));
 	function project(row) {
@@ -776,7 +840,7 @@ function fieldProjection({ binding, decimals }) {
 		for (const key of decimals) fields[key] = fields[key] == null ? null : decimalText(fields[key]);
 		return fields;
 	}
-	return { fill, raw, project, equal: (a, b) => jsonEqual(comparable(a), comparable(b)),
+	return { fill, raw, project, write: reader.write, equal: (a, b) => jsonEqual(comparable(a), comparable(b)),
 		exact: (a, b) => jsonEqual(comparable(a, true), comparable(b, true)) };
 }
 
@@ -798,9 +862,11 @@ export function orderedCommands(plan, conversions) {
 	const present = predicate(spec.present), absent = predicate(spec.absent), each = predicate(spec.each);
 	const assign = predicate(create.when), exempt = predicate(sum.unless), valid = predicate(spec.saved);
 	const active = predicate(select.active), insert = predicate(select.create), replace = predicate(select.update);
+	const args = bind(spec.arguments, checkedProjection);
+	const draft = checkedProjection(spec.draft), position = documentPayload(spec.position);
 	const units = value => decimalUnits(value, sum.scale);
 	function prepare(input, creating) {
-		const fields = { ...header.fill(input.fields), ...input.fields }, rows = input.rows.map(items.fill);
+		const fields = header.write(header.fill(input.fields), creating ? input.fields : {}), rows = input.rows.map(items.fill);
 		if (creating) {
 			for (const row of [fields, ...rows]) for (const name of Object.keys(row)) row[name] = conversions[create.convert](row[name]);
 			for (const [name, value] of Object.entries(create.defaults)) fields[name] ??= value;
@@ -809,7 +875,7 @@ export function orderedCommands(plan, conversions) {
 		if (!present(fields) && !absent({ fields, rows }) || !rows.every(each)) return;
 		if (!exempt(fields) && rows.reduce((total, row) => total + units(row[sum.field]), 0n) !== units(fields[sum.total])) return;
 		return { fields, rows, wire: rows.map((row, i) => {
-			const result = { [index]: i };
+			const result = position({ row: {}, value: i });
 			wire.apply(result, row);
 			return result;
 		}) };
@@ -847,8 +913,8 @@ export function orderedCommands(plan, conversions) {
 			const edit = prepare(input, false);
 			if (!edit) return { invalid: true };
 			if (current && project(current, owner, edit)) return { result: "unchanged" };
-			return { name: current ? "update" : "create",
-				args: { [select.owner]: owner, [select.id]: id, ...edit.fields, rows: edit.wire },
+			const name = current ? "update" : "create";
+			return { name, args: args[name]({ parent, current: current ?? null, input, fields: edit.fields, wire: edit.wire }),
 				present(result) {
 					const saved = project(result[select.result], owner, edit);
 					return saved && { [select.result]: saved };
@@ -858,7 +924,8 @@ export function orderedCommands(plan, conversions) {
 	return { editor, create: { ...command, async prepare(input, keys, read) {
 		const edit = prepare(input, true);
 		if (!edit) return { invalid: true };
-		return command.prepare({ ...input, fields: edit.fields, rows: edit.rows }, { ...keys, ...edit.fields, rows: edit.wire }, read);
+		return command.prepare(draft({ input, edit }),
+			args.loan({ keys, fields: edit.fields, wire: edit.wire }), read);
 	} } };
 }
 

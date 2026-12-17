@@ -1,19 +1,22 @@
 /** Module: collections — edit a selected row and reconcile the full replacement and its memberships. */
 import { decode, errors, slot } from "hexa/shapes.js";
-import { collectionOperations, relatedRows } from "./changes.js";
+import { collectionOperations, relatedRows, sourceReader } from "./changes.js";
 import { responseValue } from "./requests.js";
 import { choiceList, predicate } from "./selection.js";
 import { bindOperation, bindStage } from "./transitions.js";
 import { canonicalNumber, jsonEqual } from "./values.js";
-import { assignedId, documentUpdate, linkedProjection, replacementDocument } from "./writing.js";
+import { assignedId, checkedProjection, documentPayload, documentUpdate, linkedProjection, replacementDocument, withDefaults } from "./writing.js";
 
 function documentReader(plan, guard) {
 	for (const [name, entry] of Object.entries(plan.slots ?? {})) slot(name, decode(entry.shape));
 	const read = plan.read && decode(plan.read), qualify = bindStage(guard);
+	const sources = [sourceReader(plan.sourceBinding, plan.sourceRecords),
+		sourceReader(plan.positionBinding, plan.positionRecords)].filter(Boolean);
 	return async (host, keys) => {
 		const view = await host.readSection(plan.section);
 		if (read && errors(view, read).length) throw Error("Invalid document snapshot");
 		await qualify({ view }, { ...keys }, () => ({}));
+		for (const check of sources) await check(view);
 		return view;
 	};
 }
@@ -34,6 +37,7 @@ export function replacementEditor(plan) {
 			} };
 	}
 	const operation = replacementDocument(replacement, groups);
+	const versionOf = revisionOf(plan.revision);
 	return async (host, keys) => {
 		const owner = keys[ownerKey];
 		async function load() {
@@ -52,7 +56,7 @@ export function replacementEditor(plan) {
 			display[name] = group.root ? group.project(data) : data[name].map(row => group.item
 				? { [group.member]: row[group.member], ...group.project(row[group.item]) } : group.project(row));
 		}
-		return { multipart: false, display, version: plan.version.map(path => responseValue(before, path)),
+		return { multipart: false, display, version: versionOf(before),
 			async prepare(input, version) {
 				if (errors(input, edit).length) return null;
 				if (input.version !== version) return { stale: true };
@@ -64,11 +68,11 @@ export function replacementEditor(plan) {
 				if (change.missing) return { missing: true };
 				if (!change.payload) return { unchanged: true };
 				const prior = related && (await related(host, keys))[document];
-				if (peer && peer.shared.some(field => !jsonEqual(data[field] ?? null, prior[field] ?? null)))
+				if (!operation.consistent(data, prior))
 					throw Error("Divergent shared fields");
 				return { version, request: host.save(change.payload), requiresReply: false, async confirm() {
 					const [after, linked] = await Promise.all([load(), related && related(host, keys)]);
-					return host.preserved(before, after) && operation.confirm(change, after[document], peer?.shared, prior, linked?.[document]);
+					return host.preserved(before, after) && operation.confirm(change, after[document], prior, linked?.[document]);
 				} };
 			} };
 	};
@@ -84,48 +88,82 @@ function fieldsOf(spec) {
 	} };
 }
 
+/** Bind the digest to the ordered observations used to display the document. */
+function revisionOf({ project, defaults }) {
+	const version = checkedProjection(project);
+	return (view, peer, settings) => {
+		const source = { view, peer, settings };
+		return version(defaults.length ? withDefaults(source, defaults) : source).parts;
+	};
+}
+
 /** Validate the merged draft, distinguishing omitted edits from cleared and changed fields. */
 function editChecks(rules = []) {
 	const checks = rules.map(rule => ({ when: predicate(rule.when), require: predicate(rule.require), message: rule.message }));
-	return (data, current, changes) => {
+	return (data, current, changes, fields) => {
 		if (!checks.length) return;
 		const changed = Object.fromEntries(Object.entries(changes).filter(([key, value]) => !jsonEqual(value, current[key])));
-		const draft = { data, current, changes, changed, fields: { ...current, ...changes } };
+		const draft = { data, current, changes, changed, fields };
 		return checks.find(rule => rule.when(draft) && !rule.require(draft))?.message;
 	};
 }
 
 /** A source list of reviewed choices plus at most one free-text value. */
-function splitChoices({ wire, selected, other, choices, reserved, invalid, empty }) {
+function splitChoices(spec) {
+	const { wire, selected, other, choices, reserved, invalid, empty } = spec;
+	const read = checkedProjection(spec.read), display = checkedProjection(spec.display);
+	const input = checkedProjection(spec.input), write = checkedProjection(spec.write);
 	const allowed = new Set(choices);
 	return {
 		project(fields) {
-			const values = fields[wire], extra = values.filter(value => !allowed.has(value));
-			if (extra.length > 1) throw Error("Ambiguous free-text selection");
-			fields[selected] = values.filter(value => allowed.has(value)).sort();
-			fields[other] = extra[0] ?? null;
+			const { values } = read(fields);
+			values.selected.sort();
 			delete fields[wire];
+			Object.assign(fields, display(values));
 		},
 		compose(edits, next) {
-			const values = next[selected], text = next[other]?.trim();
-			if (new Set(values).size !== values.length || next[other] !== null &&
+			const { selected: values, other: raw } = input(next), text = raw?.trim();
+			if (new Set(values).size !== values.length || raw !== null &&
 				(!text || text.toLowerCase() === reserved || allowed.has(text))) return invalid;
 			if (!values.length && !text) return empty;
 			delete edits[selected];
 			delete edits[other];
-			edits[wire] = text ? [...values, text] : values;
+			Object.assign(edits, write({ values: { selected: values, other: text ?? null } }));
 		},
 	};
 }
 
-/** Predict all linked records, aborting the entire change on any conflict. */
-function linkedRecords(spec, conversions) {
-	const predict = linkedProjection(spec, conversions);
-	return (rows, expected, fields) => {
-		try {
-			const result = rows.map(row => predict(expected, row, fields).row);
-			return result.every(Boolean) ? result : null;
-		} catch { return null; }
+/** Verify linked records and the surrounding section independently of the wire payload. */
+function profilePreservation(plan, spec, conversions) {
+	const project = documentPayload(plan.preservation), saved = predicate(plan.savedProfiles);
+	const predict = linkedProjection(spec, conversions), bind = checkedProjection(plan.profileRow);
+	const rows = plan.keyed?.linked.rows ?? plan.collection.owners;
+	return (host, before, data, fields, input) => {
+		let watched, matched = false;
+		const records = [];
+		for (const original of before[rows]) {
+			if (spec.selected && original[spec.key] !== input[spec.foreignKey]) {
+				records.push(original);
+				continue;
+			}
+			if (spec.selected && matched) throw Error("Ambiguous linked document");
+			matched = true;
+			let result;
+			try { result = predict(data, original, fields); }
+			catch (error) {
+				if (spec.selected) throw error;
+				return { conflict: true };
+			}
+			if (result.invalid && spec.selected) throw Error("Invalid linked document");
+			if (!result.row) return result;
+			const source = { original, predicted: result.row };
+			if (spec.selected) source.input = input;
+			records.push(bind(source).record);
+			if (result.watched) watched = result.watched;
+		}
+		if (spec.selected && !matched) throw Error("Missing linked document");
+		const expected = project({ before, records });
+		return { watched, preserved: after => saved({ records, after }) && host.preserved(expected, after) };
 	};
 }
 
@@ -214,14 +252,14 @@ export function formEditor(plan, conversions, tables) {
 	const actions = plan.actions && collectionOperations(plan.actions);
 	const peerShape = plan.peer && decode(plan.peer.read);
 	const configure = plan.categories && configuredFields(plan);
-	const collection = plan.collection && collectionEdit(plan.collection, writer, plan.initial);
-	const predict = plan.profile && linkedRecords(plan.profile, conversions);
+	const collection = plan.collection && collectionEdit(plan.collection, writer);
+	const payload = !collection && !actions && documentPayload(plan.form.payload);
+	const preserve = plan.profile && profilePreservation(plan, plan.profile, conversions);
 	const choices = split && splitChoices(split), eligible = require && predicate(require);
 	const check = editChecks(plan.checks);
 	const formats = Object.entries(plan.formats ?? {}).map(([key, name]) => [key, conversions[name]]);
-	const context = Object.entries(plan.form.context ?? {});
 	const options = table && Object.entries(tables[table]).sort((a, b) => a[1].localeCompare(b[1]));
-	const versionOf = view => plan.version.map(path => responseValue(view, path));
+	const versionOf = revisionOf(plan.revision), draft = plan.draft && documentPayload(plan.draft);
 	function project(row) {
 		const fields = writer.project(row);
 		if (typeof fields[plan.amount] === "number") fields[plan.amount] = String(fields[plan.amount]);
@@ -246,37 +284,36 @@ export function formEditor(plan, conversions, tables) {
 			configured?.display ?? { fields: project(data) };
 		if (table) display[table] = options;
 		for (const name of plan.form.options ?? []) display[name] = tables[name];
-		return { display, version: versionOf({ ...before, peer, settings }), multipart: false, prepare(input, version) {
+		return { display, version: versionOf(before, peer, settings), multipart: false, prepare(input, version) {
 			if (errors(input, edit).length) return null;
 			if (input.version !== version) return { stale: true };
 			if (collection || actions) {
-				const values = { ...before };
-				for (const [name, path] of context) values[name] = responseValue(before, path);
-				const change = actions ? actions.plan(input[plan.form.action], data, { ...input, [plan.actions.owner]: keys[source] })
-					: collection.plan(data, keys[source], input, values, peer?.[document]);
+				const change = actions ? actions.plan(input[plan.form.action], data, { input, keys, before })
+					: collection.plan(data, keys[source], input, before, peer?.[document]);
 				if (change.error) return { error: change.error };
 				if (change.missing) return { missing: true };
 				if (change.blocked) return { message: change.blocked };
 				if (!change.created && !change.membershipId && jsonEqual(data, change.expected)) return { unchanged: true };
-				let preserved = before;
-				if (predict) {
-					const owners = plan.collection.owners, records = predict(before[owners], change.expected, input.fields);
-					if (!records) return { blocked: conflict };
-					preserved = { ...before, [owners]: records };
+				let preserved = after => host.preserved(before, after);
+				if (preserve) {
+					const result = preserve(host, before, change.expected, input.fields, input);
+					if (!result.preserved) return { blocked: conflict };
+					preserved = result.preserved;
 				}
 				return { version, request: change.request ?? host.save(change.payload), requiresReply: !!change.created, async confirm(reply) {
 					if (change.created && !change.bindCreated(reply)) return null;
 					const { view: after, peer: linked } = await load();
-					if (!host.preserved(preserved, after)) return null;
-					return actions ? jsonEqual(change.expected, after[document]) && {} : collection.confirm(change, after[document], peer, linked);
+					if (!preserved(after)) return null;
+					return actions ? change.confirm(after[document]) && {} : collection.confirm(change, after[document], peer, linked);
 				} };
 			}
-			const edits = { ...input.fields }, next = { ...display.fields, ...edits };
+			const edits = structuredClone(input.fields);
 			if (configured) for (const key of Object.keys(edits)) {
 				if (!Object.hasOwn(display.fields, key)) return { error: "Unavailable section field" };
 				if (jsonEqual(display.fields[key], edits[key])) delete edits[key];
 			}
-			const error = configured?.validate(next) || check(data, display.fields, edits) || choices?.compose(edits, next);
+			const next = draft({ current: display.fields, changes: edits });
+			const error = configured?.validate(next) || check(data, display.fields, edits, next) || choices?.compose(edits, next);
 			if (error) return { error };
 			for (const [key, format] of formats) if (edits[key] != null) edits[key] = format(edits[key]);
 			const unchanged = { unchanged: plan.form.refreshUnchanged ? { version, ...display } : {} };
@@ -286,9 +323,7 @@ export function formEditor(plan, conversions, tables) {
 			const wanted = writer.comparable(expected);
 			if (jsonEqual(wanted, writer.comparable(data))) return unchanged;
 			if (eligible && !eligible(next)) return { message: blocked };
-			const payload = { ...expected };
-			for (const key of plan.preserveRows ?? []) payload[key] = [];
-			return { version, request: host.save(payload), requiresReply: false, async confirm() {
+			return { version, request: host.save(payload({ expected })), requiresReply: false, async confirm() {
 				const { view: after } = await load();
 				if (!host.preserved(before, after) || !jsonEqual(writer.comparable(expected, true), writer.comparable(after[document], true))) return null;
 				return refresh ? { version: await host.digest(versionOf(after)), fields: project(after[document]) } : {};
@@ -300,6 +335,7 @@ export function formEditor(plan, conversions, tables) {
 /** Upload requires a fresh returned identity. Removal can be confirmed after a lost reply. */
 function attachmentEditor(spec, document, comparable) {
 	const upload = bindOperation(spec.upload), clear = bindOperation(spec.clear);
+	const project = checkedProjection(spec.snapshot);
 	const identity = decode(spec.identity), edit = decode(spec.edit);
 	return (host, keys, before, load, form, version) => {
 		const files = form?.getAll("file") ?? [], file = files[0];
@@ -310,7 +346,7 @@ function attachmentEditor(spec, document, comparable) {
 		const current = responseValue(before[document], spec.path);
 		if (current != null && errors(current, identity).length) return { message: "Invalid document identity" };
 		if (!file && current == null) return { unchanged: true };
-		const snapshot = view => ({ [document]: comparable(view[document]) });
+		const snapshot = view => project({ view, keys, normalized: comparable(view[document]) });
 		const change = (file ? upload : clear)(snapshot(before), keys, file, async () => {
 			const after = await load();
 			if (!host.preserved(before, after)) throw Error("Unexpected linked changes");
@@ -323,37 +359,47 @@ function attachmentEditor(spec, document, comparable) {
 
 /** Edit one owner's document, sending a sparse collection but verifying the entire snapshot. */
 export function keyedDocument(plan, conversions, tables = {}) {
-	const { owner, target, document, display, sequence, effect, guard, omit, context, linked, options, select } = plan.keyed;
+	const { owner, target, document, display, sequence, effect, guard, linked, options, select } = plan.keyed;
+	const memberPayload = documentPayload(plan.keyed.member), rootPayload = plan.keyed.root && documentPayload(plan.keyed.root);
+	const relatedArgs = plan.keyed.related && checkedProjection(plan.keyed.related);
 	const read = documentReader(plan, guard), edit = decode(plan.edit);
 	const member = select ? plan.variants[select.member] : plan, writer = fieldsOf(member);
 	const check = editChecks(plan.checks), { visibility, labelOrder } = plan.keyed;
+	const versionOf = revisionOf(plan.revision), draft = plan.draft && documentPayload(plan.draft);
 	const root = select ? plan.variants[select.root] : plan.root, main = root && fieldsOf(root);
 	const list = select && plan.variants[select.collection], item = list && fieldsOf(list);
-	const collection = list && collectionEdit(list.collection, item, list.initial);
+	const collection = list && collectionEdit(list.collection, item);
 	const formats = Object.entries(member.formats).map(([key, name]) => [key, conversions[name]]);
 	const related = effect && relatedRows(effect.records), settings = effect && decode(effect.settingsShape);
-	const predict = linked && (linked.all ? linkedRecords : linkedProjection)(linked.projection, conversions);
+	const preserve = linked && profilePreservation(plan, linked.projection, conversions);
 	const watch = linked?.records && relatedRows(linked.records), normalize = linked && conversions[linked.normalize];
-	const clear = Object.entries(plan.keyed.clear ?? {});
+	const clear = Object.values(plan.keyed.clear ?? {}).map(rule => ({
+		selected: predicate(rule.selected), display: checkedProjection(rule.display),
+		when: predicate(rule.when), allowed: predicate(rule.allowed), apply: checkedProjection(rule.apply),
+	}));
 	const choices = Object.fromEntries((options ?? []).map(name => [name, tables[name]]));
+	const comparison = plan.keyed.comparison;
+	const position = sequence && documentPayload(plan.keyed.position);
+	const normalizeRow = documentPayload(comparison.row), normalizeSection = documentPayload(comparison.section);
+	const matches = predicate(comparison.saved);
 	function project(row) {
 		const values = writer.project(row[target]);
-		for (const [flag] of clear) values[flag] = values[flag] === true;
+		for (const rule of clear) Object.assign(values, rule.display({ selected: rule.selected(values) }));
 		for (const key of plan.amounts ?? []) if (values[key] != null) values[key] = canonicalNumber(String(values[key]));
 		for (const [key, format] of formats) values[key] = format.read(values[key]);
 		return values;
 	}
 	function comparable(value, selected, changes) {
-		const result = main ? main.comparable(value) : { ...value };
-		result[plan.rows] = value[plan.rows].map(row => {
+		const rows = value[plan.rows].map(row => {
 			const body = writer.comparable(row[target]);
 			if (row[owner] === selected) for (const [key, format] of formats)
 				if (Object.hasOwn(changes, key)) body[key] = format.read(body[key]);
-			return { ...row, [target]: body };
+			return normalizeRow({ row, body });
 		});
-		if (plan.keyed.orderByOwner) result[plan.rows].sort((a, b) => a[owner] - b[owner]);
-		if (list) result[list.listKey] = value[list.listKey].map(row => item.comparable(row));
-		return result;
+		if (plan.keyed.orderByOwner) rows.sort((a, b) => a[owner] - b[owner]);
+		const source = { base: main ? main.comparable(value) : value, rows };
+		if (list) source.items = value[list.listKey].map(row => item.comparable(row));
+		return normalizeSection(source);
 	}
 	const attachment = plan.document && attachmentEditor(plan.document, document, comparable);
 	return async (host, keys, multipart = false) => {
@@ -375,7 +421,7 @@ export function keyedDocument(plan, conversions, tables = {}) {
 		if (list) output[list.listKey] = data[list.listKey].map(row => ({
 			id: row[list.collection.key], label: row[list.label], fields: item.project(row) }));
 		if (attachment) output[plan.document.display] = responseValue(data, plan.document.path) != null;
-		return { multipart, version: plan.version.map(path => responseValue(before, path)), display: output,
+		return { multipart, version: versionOf(before), display: output,
 			async prepare(input, version) {
 				if (multipart) return attachment(host, keys, before, load, input, version);
 				if (errors(input, edit).length) return null;
@@ -397,11 +443,11 @@ export function keyedDocument(plan, conversions, tables = {}) {
 				const expected = structuredClone(data), selected = expected[plan.rows][index];
 				const changes = { ...input.fields }, current = atRoot ? main.project(data) : projected.get(id);
 				if (Object.keys(changes).some(key => !Object.hasOwn(current, key))) return { error: "Unavailable section field" };
-				for (const [flag, keys] of clear) if (changes[flag] === false) {
-					if (keys.some(key => changes[key] != null)) return { error: plan.keyed.conflicting };
-					for (const key of keys) changes[key] = null;
+				for (const rule of clear) if (rule.when(input.fields)) {
+					if (!rule.allowed(input.fields)) return { error: plan.keyed.conflicting };
+					Object.assign(changes, rule.apply(input.fields));
 				}
-				const error = check(data, current, changes);
+				const error = check(data, current, changes, draft?.({ current, changes }));
 				if (error) return { error };
 				for (const [key, format] of formats) if (changes[key] != null) changes[key] = format.write(changes[key]);
 				if (atRoot) main.apply(expected, changes, current);
@@ -410,26 +456,17 @@ export function keyedDocument(plan, conversions, tables = {}) {
 				if (jsonEqual(current, next) || jsonEqual(comparable(data, id, changes), comparable(expected, id, changes)))
 					return { unchanged: true };
 				if ((atRoot ? root : member).required?.some(key => !next[key])) return null;
-				if (sequence) expected[sequence.rows].forEach((row, i) => { row[sequence.field] = i; });
-				const payload = plan.keyed.whole ? expected : { ...expected, [plan.rows]: atRoot ? [] : [selected] };
-				for (const key of omit) payload[key] = [];
-				let verify, preserved = before;
-				if (linked?.all) {
-					const records = predict(before[linked.rows], expected, changes);
-					if (!records) return { blocked: linked.conflict };
-					preserved = { ...before, [linked.rows]: records };
-				} else if (linked) {
-					const records = [...before[linked.rows]];
-					const position = records.findIndex(row => row[linked.projection.key] === input[owner]);
-					const result = predict(expected, records[position], changes);
-					if (result.invalid) throw Error("Invalid linked document");
+				if (sequence) expected[sequence.rows] = expected[sequence.rows].map((row, value) => position({ row, value }));
+				const payload = (atRoot ? rootPayload : memberPayload)({ expected, input, selected: selected ?? null });
+				let verify, preserved = after => host.preserved(before, after);
+				if (linked) {
+					const result = preserve(host, before, expected, changes, input);
 					if (result.protected) return { blocked: linked.protected };
-					if (!result.row) return { blocked: linked.conflict };
-					records[position] = result.row;
-					preserved = { ...before, [linked.rows]: records };
+					if (!result.preserved) return { blocked: linked.conflict };
+					preserved = result.preserved;
 					if (result.watched) {
 						const [from, to] = result.watched.map(normalize);
-						verify = await watch(host.readJson, { ...keys, [owner]: input[owner] },
+						verify = await watch(host.readJson, relatedArgs({ keys, input, selected, before }),
 							{ normalize, changed: from !== to && [from, to] });
 					}
 				}
@@ -437,37 +474,43 @@ export function keyedDocument(plan, conversions, tables = {}) {
 					const starting = current[effect.field] !== effect.to && changes[effect.field] === effect.to;
 					const config = starting && await host.settings();
 					if (starting && errors(config, settings).length) throw Error("Invalid effect settings");
-					const values = { ...keys, [owner]: input[owner] };
-					for (const [name, path] of Object.entries(context)) values[name] = responseValue(before, path);
-					verify = await related(host.readJson, values, {
+					verify = await related(host.readJson, relatedArgs({ keys, input, selected, before }), {
 						expect: starting && (responseValue(config, effect.setting) ?? effect.default) });
 				}
 				return { version, request: host.save(payload), requiresReply: false, async confirm() {
 					const [after, result] = await Promise.all([load(), verify ? verify() : {}]);
-					return result && host.preserved(preserved, after) &&
-						jsonEqual(comparable(expected, id, changes), comparable(after[document], id, changes)) ? result : null;
+					return result && preserved(after) &&
+						matches({ expected: comparable(expected, id, changes), saved: comparable(after[document], id, changes) }) ? result : null;
 				} };
 			} };
 	};
 }
 
-// Match drafts one-to-one even when the source reorders them and assigns keys.
-function matchDrafts(expected, actual, key) {
+// Match drafts one-to-one even when the source reorders them and assigns keys. Identical drafts have no
+// unambiguous match, so they are deliberately left unconfirmed.
+function matchDrafts(expected, actual, key, assign) {
 	if (!Array.isArray(expected) || !Array.isArray(actual)) return expected === actual;
+	const ids = actual.map(row => row[key]).filter(id => id != null);
+	if (new Set(ids).size !== ids.length) return false;
+	const reserved = new Set(expected.map(row => row[key]));
 	const remaining = [...actual];
 	for (const row of expected) {
-		const index = remaining.findIndex(saved => jsonEqual(row[key] == null && Number.isSafeInteger(saved[key]) && saved[key] > 0
-			? { ...row, [key]: saved[key] } : row, saved));
-		if (index < 0) return false;
+		const matches = saved => row[key] == null
+			? !reserved.has(saved[key]) && Number.isSafeInteger(saved[key]) && saved[key] > 0 && jsonEqual(assign({ row, value: saved[key] }), saved)
+			: jsonEqual(row, saved);
+		const index = remaining.findIndex(matches);
+		if (index < 0 || remaining.findLastIndex(matches) !== index) return false;
 		remaining.splice(index, 1);
 	}
 	return !remaining.length;
 }
 
-function memberships({ actions, foreignKey, destination, ambiguous, noDefault, match }, memberKey) {
+function memberships({ actions, foreignKey, destination, ambiguous, noDefault, match, generated, context, savedContext }, memberKey) {
 	const { collection, record, key, index, owner } = actions;
-	const { child, childKey, parentKey, member, target } = actions.operations.move;
+	const { child, childKey, parentKey } = actions.operations.move;
 	const operator = collectionOperations(actions);
+	const projectLink = checkedProjection(generated);
+	const projectContext = documentPayload(context), confirmContext = predicate(savedContext);
 	const pairs = Object.entries(match);
 	const links = (rows, id) => rows.flatMap(entry => entry[child]).filter(link => link[foreignKey] === id);
 	function defaultTarget(rows) {
@@ -494,16 +537,15 @@ function memberships({ actions, foreignKey, destination, ambiguous, noDefault, m
 			}
 			return true;
 		},
-		plan(change, peer, fields) {
-			const rows = peer[collection], to = fields?.[destination];
+		plan(change, peer, input, owner) {
+			const rows = peer[collection], to = input.fields?.[destination];
 			if (to != null) {
 				const matches = links(rows, change.id);
 				if (change.creating || matches.length !== 1) return { error: ambiguous };
 				if (!rows.some(row => row[record][key] === to)) return { missing: true };
 				if (matches[0][parentKey] === to) return change;
-				const membershipId = matches[0][childKey];
-				const move = operator.plan("move", peer, { [member]: membershipId, [target]: to });
-				return move.blocked ? move : { ...change, membershipId, peerExpected: move.expected, request: move.request };
+				const move = operator.plan("move", peer, { input, owner, link: matches[0] });
+				return move.blocked ? move : { ...change, membershipId: matches[0][childKey], confirmMove: move.confirm, request: move.request };
 			}
 			if (change.creating) {
 				change.destination = defaultTarget(rows);
@@ -512,24 +554,32 @@ function memberships({ actions, foreignKey, destination, ambiguous, noDefault, m
 			return change;
 		},
 		confirm(change, before, after, expectedRows, id) {
-			const expected = change.peerExpected ?? structuredClone(before.data), rows = expected[collection];
+			if (!confirmContext({ expected: projectContext({ before, records: expectedRows }), after })) return false;
+			if (change.confirmMove) return change.confirmMove(after.data);
+			const expected = structuredClone(before.data), rows = expected[collection];
 			if (change.creating) {
 				const added = links(after.data[collection], id);
 				if (added.length !== 1) return false;
 				const list = rows.find(row => row[record][key] === change.destination)[child];
-				list.push({ [childKey]: added[0][childKey], [owner]: before[owner], [parentKey]: change.destination, [foreignKey]: id });
+				list.push(projectLink({ added: added[0], before, destination: change.destination, id }));
 				list.sort((a, b) => a[childKey] - b[childKey]);
 			} else if (change.removed != null) {
 				for (const row of rows) row[child] = row[child].filter(link => link[foreignKey] !== change.removed);
 			}
-			return jsonEqual(expected, after.data) && jsonEqual({ ...before.context, [child]: expectedRows }, after.context);
+			return jsonEqual(expected, after.data);
 		},
 	};
 }
 
 /** Bind one collection policy to its already decoded document writer. */
-export function collectionEdit(spec, writer, initial) {
+export function collectionEdit(spec, writer) {
 	if (spec.effect !== "collection") throw Error("Expected a collection edit");
+	const payload = documentPayload(spec.payload);
+	const insert = checkedProjection(spec.insert), savedDocument = predicate(spec.saved), assigned = predicate(spec.assigned);
+	const initial = spec.insert.fields.defaults;
+	const overlay = documentPayload(spec.overlay), reset = spec.reset && documentPayload(spec.reset);
+	const validation = checkedProjection(spec.validation);
+	const guardDefaults = Object.entries(initial).map(([field, value]) => [[field], value]);
 	const { list, key, owner, parent, sequence, membership, order, drafts } = spec;
 	const guards = spec.guards.map(rule => ({ ...rule, when: decode(rule.when), require: decode(rule.require) }));
 	const relation = membership && memberships(membership, key);
@@ -541,38 +591,44 @@ export function collectionEdit(spec, writer, initial) {
 		for (const field of spec.omitNull ?? []) value[field] ??= null;
 		return writer.project(value);
 	};
-	const reindex = (items, field) => items.forEach((row, i) => { row[field] = i; });
+	const generated = documentPayload(spec.generated), draftId = drafts && documentPayload(spec.draftId);
+	const position = spec.position && documentPayload(spec.position);
+	const reindex = items => items.forEach((row, value) => { items[value] = position({ row, value }); });
 	return {
 		defaultTarget: relation?.defaultTarget,
 		validPeer: relation?.valid,
 		plan(data, sourceId, input, context, peer) {
 			const { id, fields } = input, value = input[owner];
 			if (id === null && fields === null) return { error: "Choose a row to remove" };
-			const expected = structuredClone(data), items = rows(expected, value);
-			if (!items || spec.owners && !context[spec.owners].some(row => row[key] === value)) return { missing: true };
+			const expected = structuredClone(data);
+			const selected = spec.owners ? context[spec.owners].find(row => row[key] === value) :
+				parent && expected[parent.list].find(row => responseValue(row, parent.key) === value);
+			const items = parent ? selected?.[list] : expected[list];
+			if (!items || owner && !selected) return { missing: true };
 			const index = items.findIndex(row => row[key] === id && (!owner || row[owner] === value));
 			const current = items[index];
 			if (id !== null && !current) return { missing: true };
 			const change = { expected, owner: value, id: fields ? id : null, creating: id === null, removed: fields ? null : id };
-			if (relation && fields?.[membership.destination] != null) return relation.plan(change, peer, fields);
+			if (relation && fields?.[membership.destination] != null) return relation.plan(change, peer, input, sourceId);
 			if (!fields) items.splice(index, 1);
 			else if (spec.promote && fields[spec.promote]) {
 				if (!current) return { error: "Select an existing row" };
 				if (items.find(row => row[owner] === value) === current) return { expected: data };
 				items.unshift(...items.splice(index, 1));
 			} else {
-				const next = current ? structuredClone(current) : { [key]: null, [spec.link]: sourceId, ...(owner && { [owner]: value }) };
+				const source = { sourceId, input };
+				if (owner) source.selected = selected;
 				if (sequence) {
-					next[sequence.field] ??= items.reduce((n, row) => Math.max(n, row[sequence.field] + 1), 0);
-					if (next[sequence.field] > sequence.max) return { blocked: sequence.blocked };
+					source.position = current?.[sequence.field] ?? items.reduce((n, row) => Math.max(n, row[sequence.field] + 1), 0);
+					if (source.position > sequence.max) return { blocked: sequence.blocked };
 				}
-				for (const field of spec.reset ?? []) next[field] = {};
-				const defaults = !current ? initial : order === "append" ? { ...initial, ...writer.project(current) } : null;
-				writer.apply(next, { ...defaults, ...fields });
+				const seed = !current && insert(source);
+				const next = !current ? seed.row : reset ? reset({ current }) : structuredClone(current);
+				const defaults = !current ? seed.defaults : order === "append" ? overlay({ defaults: initial, fields: writer.project(current) }) : null;
+				writer.apply(next, defaults ? overlay({ defaults, fields }) : fields);
 				const unchanged = current && jsonEqual(comparable(current), comparable(next));
 				if (!unchanged || spec.validateUnchanged) {
-					const projected = { ...initial, ...writer.project(next) };
-					for (const field of spec.context ?? []) projected[field] = context[field];
+					const projected = validation({ fields: withDefaults(writer.project(next), guardDefaults), view: context });
 					for (const guard of guards)
 						if (!errors(projected, guard.when).length && errors(projected, guard.require).length) return { error: guard.message };
 				}
@@ -581,18 +637,18 @@ export function collectionEdit(spec, writer, initial) {
 				if (current && order !== "append") items[index] = next;
 				else items.push(next);
 			}
-			if (spec.reindex || !fields && spec.reindexRemoved) reindex(items, spec.reindex ?? spec.reindexRemoved);
-			if (spec.sibling) reindex(expected[spec.sibling.list], spec.sibling.field);
-			change.payload = { ...expected };
-			for (const name of spec.preserve) change.payload[name] = [];
-			return relation ? relation.plan(change, peer, fields) : change;
+			if (spec.reindex || !fields && spec.reindexRemoved) reindex(items);
+			if (spec.sibling) reindex(expected[spec.sibling.list]);
+			change.payload = payload({ expected });
+			return relation ? relation.plan(change, peer, input, sourceId) : change;
 		},
 		confirm(change, data, before, after, normalize = value => value) {
 			const expected = structuredClone(change.expected), actual = structuredClone(data);
 			const wanted = rows(expected, change.owner), saved = rows(actual, change.owner);
 			if (!saved || wanted.length !== saved.length) return null;
-			const id = change.creating ? assignedId(wanted, saved, key) : change.id;
-			if (change.creating && !id) return null;
+			const id = change.creating ? assignedId(wanted, saved, key, generated) : change.id;
+			if (change.creating && (!id || !assigned({ expected: wanted.find(row => row[key] === id),
+				saved: saved.find(row => row[key] === id) }))) return null;
 			if (order === "append") wanted.sort(byKey);
 			for (const items of [wanted, saved]) {
 				if (order === "key") items.sort(byKey);
@@ -606,11 +662,12 @@ export function collectionEdit(spec, writer, initial) {
 				for (const field of spec.omitNull) if (row[field] === null && !Object.hasOwn(stored, field)) delete row[field];
 			}
 			if (drafts) {
-				if (!matchDrafts(expected[drafts], actual[drafts], key)) return null;
+				if (!matchDrafts(expected[drafts], actual[drafts], key, draftId)) return null;
 				delete expected[drafts];
 				delete actual[drafts];
 			}
-			if (!jsonEqual(normalize(expected), normalize(actual)) || relation && !relation.confirm(change, before, after, wanted, id)) return null;
+			if (!savedDocument({ expected: normalize(expected), saved: normalize(actual) }) ||
+				relation && !relation.confirm(change, before, after, wanted, id)) return null;
 			return spec.result ? { [spec.result]: id } : {};
 		},
 	};

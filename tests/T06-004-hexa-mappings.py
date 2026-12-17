@@ -77,6 +77,17 @@ def values(log, handle) -> dict:
 # -----------------------------------------------------------------------------
 
 
+def test_handle_selection_is_sorted_and_isolated_for_repeated_scopes():
+	program = operator().compile(MAPPING)
+	index = StateIndex(state(), program.model)
+	for plan in program.plans:
+		expected = sorted(h for h, item in index.instances.items() if program.model.isA(item["type"], plan.source))
+		selected = index.handlesOf(plan.source)
+		assert selected == expected
+		selected.clear()
+		assert index.handlesOf(plan.source) == expected
+
+
 def test_bond_unfolds_into_the_spec06_tree():
 	program = operator().compile(MAPPING)
 	plan = next(item for item in program.plans if item.name == "InstrumentInstrument")

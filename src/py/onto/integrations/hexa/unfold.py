@@ -124,6 +124,9 @@ class StateIndex:
 		self.model = model
 		self.sources = state.get("sources", {})
 		self.instances = state.get("instances", {})
+		self.byType: dict[str, list[str]] = {}
+		for handle, item in self.instances.items():
+			self.byType.setdefault(item["type"], []).append(handle)
 		self.scope = (state.get("obs") or {}).get("scope") or (state.get("obs") or {}).get("ontology") or ""
 		self.values: dict[str, dict[str, list[dict]]] = {}
 		self.exists: dict[str, list[dict]] = {}
@@ -146,7 +149,7 @@ class StateIndex:
 
 	def handlesOf(self, typePath: str) -> list[str]:
 		"""Instances of `typePath` or its specialisations, in handle order."""
-		return sorted(handle for handle, item in self.instances.items() if self.model.isA(item["type"], typePath))
+		return sorted(handle for kind, handles in self.byType.items() if self.model.isA(kind, typePath) for handle in handles)
 
 	def claims(self, handle: str, key: str, context: str | None) -> list[dict]:
 		"""One attribute slot, never mixing claims from distinct contexts."""

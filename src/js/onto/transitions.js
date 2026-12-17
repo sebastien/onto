@@ -2,7 +2,7 @@
 import { decode, errors, reshape, slot } from "hexa/shapes.js";
 import { responseValue, writeRequest } from "./requests.js";
 import { jsonEqual, valueKey } from "./values.js";
-import { documentUpdate, withDefaults } from "./writing.js";
+import { checkedProjection, documentUpdate, withDefaults } from "./writing.js";
 
 function copyValue(row, path, spec, values) {
 	if (!path.length) {
@@ -142,9 +142,10 @@ export function bindOperation(op) {
 		const request = writeRequest(args.external && op.external ? op.external : op.request, args);
 		for (const field of op.optional ?? []) if (Object.hasOwn(args, field)) request.body[field] = args[field];
 		const started = Date.now();
-		if (op.upload) {
+		if (op.upload || op.multipart) {
+			const metadata = op.upload ? String(args[op.upload.metadata]) : JSON.stringify(request.body);
 			request.body = new FormData();
-			request.body.set("metadata", String(args[op.upload.metadata]));
+			request.body.set("metadata", metadata);
 			request.body.set("file", file);
 		}
 		return {
@@ -261,7 +262,16 @@ function trimScale(row, key) {
 /** Render only catalogue reads and expand keyed collections in original order. */
 export function transitionReads(plan, readJson, shapes, confirm) {
 	const fetch = async (name, args) => {
-		const answer = await readJson(writeRequest(plan.reads[name], args));
+		let answer = await readJson(writeRequest(plan.reads[name], args));
+		const projection = plan.projectReads?.[name];
+		if (projection) {
+			const fields = {};
+			for (const [key, path] of Object.entries(projection)) {
+				const value = stageValue(answer, path);
+				if (value !== undefined) fields[key] = value;
+			}
+			answer = fields;
+		}
 		if (shapes && errors(answer, shapes[name]).length) throw Error(`Invalid transition read: ${name}`);
 		return answer;
 	};
@@ -273,18 +283,20 @@ export function transitionReads(plan, readJson, shapes, confirm) {
 }
 
 /** Resolve a closed choice or its bounded, non-reserved free-text alternative. */
-export function choiceArgument({ field, other }, input) {
-	let value = input[field];
-	if (value === other.value) {
-		value = input[other.text].trim();
+export function choiceArgument({ field, other, arguments: projections }) {
+	const preset = checkedProjection(projections.preset), custom = checkedProjection(projections.custom);
+	return input => {
+		if (input[field] !== other.value) return preset(input);
+		const value = input[other.text].trim();
 		if (value.length > other.limit || other.reserved.includes(value)) return null;
-	}
-	return { [field]: value };
+		return custom({ ...input, [other.text]: value });
+	};
 }
 
 /** Bind dependent choices to the checked record, tenant and enabled features. */
 function transitionForm(plan) {
 	const spec = plan.workflow, { primary, dependent, label } = spec;
+	const project = primary && checkedProjection(spec.arguments);
 	if (primary) return async (before, keys, host) => {
 		const row = stageValue(before, spec.record), unset = row[primary.field] == null;
 		const values = [...primary.values];
@@ -294,23 +306,25 @@ function transitionForm(plan) {
 			display: { [primary.options]: unset ? values : [], [dependent.options]: options },
 			arguments(input) {
 				const next = input[primary.field] ?? row[primary.field];
-				return { [primary.field]: input[primary.field], [dependent.field]: input[dependent.field],
-					[primary.result]: next, [dependent.result]: next === dependent.when
-						? input[dependent.field] ?? row[dependent.field] ?? dependent.default : dependent.default };
+				return project({ input, primary: next, dependent: next === dependent.when
+					? input[dependent.field] ?? row[dependent.field] ?? dependent.default : dependent.default });
 			} };
 	};
 	if (label) return (before, keys) => {
 		const row = stageValue(before, label.rows).find(item => item[label.key] === keys[label.match]);
 		return { display: { [label.output]: label.fields.map(key => row[key]).filter(Boolean).join(" ") } };
 	};
-	if (spec.other) return before => ({ display: {}, version: stageValue(before, spec.snapshot),
-		arguments: input => choiceArgument(spec, input) });
+	if (spec.other) {
+		const project = choiceArgument(spec);
+		return before => ({ display: {}, version: stageValue(before, spec.snapshot), arguments: project });
+	}
 	throw Error("Missing transition projection");
 }
 
 /** Bind a trusted catalogue once. Each attempt has its own arguments and generated identities. */
 export function transitions(plan) {
 	const describe = transitionForm(plan);
+	const dispatch = checkedProjection(plan.dispatch);
 	const operations = new Map(Object.entries(plan.operations).map(([key, op]) => [key, bindOperation(op)]));
 	const stages = [plan.initial, ...plan.stages ?? []].map(bindStage);
 	const shapes = Object.fromEntries(Object.entries(plan.shapes).map(([key, shape]) => [key, decode(shape)]));
@@ -344,7 +358,7 @@ export function transitions(plan) {
 				const name = plan.workflow.select ? input[plan.workflow.select] : "default";
 				const values = options.arguments ? options.arguments(input) : {};
 				if (!values || !operations.has(name)) return null;
-				const change = operations.get(name)(before, { ...values, ...keys }, file, read, bytes);
+				const change = operations.get(name)(before, dispatch({ keys, edit: values }), file, read, bytes);
 				return { version: input.version, ...change, async confirm(reply) {
 					const result = await change.confirm(reply);
 					return result && present ? present(result, reply, plan.operations[name]) : result;

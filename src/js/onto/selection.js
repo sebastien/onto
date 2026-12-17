@@ -1,19 +1,15 @@
 /** Module: selection — checked choices, membership changes and versioned state transitions. */
-import { decode, errors, slot } from "hexa/shapes.js";
+import { decode, errors } from "hexa/shapes.js";
 import { creationCommand } from "./creation.js";
-import { listRequestFor, writeRequest } from "./requests.js";
+import { listRequestFor, requestFor, writeRequest } from "./requests.js";
 import { bindOperation, bindStage, stageValue, transitionReads } from "./transitions.js";
 import { canonicalNumber, jsonEqual, valueKey } from "./values.js";
-import { documentUpdate, withDefaults } from "./writing.js";
+import { documentPayload, documentUpdate, predicate, withDefaults } from "./writing.js";
 
 const map = (fields, fn) => Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, fn(value)]));
 const project = (row, paths) => map(paths, path => path ? stageValue(row, path) : null);
 
-export function predicate(spec) {
-	for (const [name, entry] of Object.entries(spec.slots)) slot(name, decode(entry.shape));
-	const shape = decode(spec.check);
-	return value => !errors(value, shape).length;
-}
+export { predicate };
 
 /** Qualify a source update against checked reads and reconcile its declared effects.
  * The source writer still owns the request; the transition only predicts read-back. */
@@ -21,6 +17,7 @@ export function checkedUpdate(spec, reads, write, convert, envelope) {
 	const initial = bindStage(spec.initial), confirm = bindOperation(spec.effect), membership = spec.membership;
 	const match = spec.select && predicate(spec.select.match);
 	const gates = spec.guards.map(rule => [predicate(rule), rule.message]);
+	const source = documentPayload(spec.source), merge = map(spec.merge ?? {}, documentPayload);
 	const waves = stages => stages.map(stage => [stage, bindStage(stage)]);
 	const inspect = waves(spec.inspect ?? []), prepare = waves(spec.prepare), verify = waves(spec.verify);
 	const variants = spec.variants?.map(item => ({ ...item, matches: predicate(item.check) }));
@@ -81,11 +78,11 @@ export function checkedUpdate(spec, reads, write, convert, envelope) {
 		if (spec.single) keys.replacement = [keys.value];
 		try { await check(prepare, before, keys); }
 		catch { return { result: "rejected", ...(spec.refusal && { message: spec.refusal }), ...(spec.refusalStatus && { status: spec.refusalStatus }) }; }
-		const source = stageValue(before, spec.row);
-		const row = spec.copy ? { ...source, ...project({ ...before, keys }, spec.copy) } : source;
+		const copies = project({ ...before, keys }, spec.copy ?? {});
+		const row = source({ row: stageValue(before, spec.row), copies });
 		const request = await write(row, keys, before);
-		for (const [field, path] of Object.entries(spec.merge ?? {}))
-			request.body[field] = { ...stageValue(before, path), ...request.body[field] };
+		for (const [field, apply] of Object.entries(merge))
+			request.body[field] = apply({ original: copies[field], edited: request.body[field] });
 		Object.assign(keys, project(request.body, spec.outputs ?? {}));
 		const change = confirm(before, { ...keys, body: request.body }, null, async (_, args) => {
 			const after = await load(args);
@@ -124,6 +121,7 @@ export function fieldChanges(plan, conversions) {
 		};
 	});
 	const writer = documentUpdate(plan.writer), link = plan.link && documentUpdate(plan.link);
+	const mirror = plan.mirror && documentUpdate(plan.mirror);
 	const operations = map(plan.operations, op => ({ ...op, check: op.check && bindStage(op.check) }));
 	const fields = new Map();
 	for (const spec of plan.fields) {
@@ -133,7 +131,7 @@ export function fieldChanges(plan, conversions) {
 			options: spec.options && choiceList(spec.options), related: spec.related && bindStage(spec.related),
 			operation: operations[spec.operation], source: spec.path.split(".")[0] });
 	}
-	const valueAt = (row, field) => stageValue(row, field.path) ?? null;
+	const valueAt = (values, field) => values[field.control.key] ?? null;
 	const eligible = (row, field) => !field.eligible || guards[field.eligible](row);
 	const same = (field, a, b) => a === b || field.numeric && a != null && b != null &&
 		!errors(a, field.value).length && !errors(b, field.value).length && canonicalNumber(a) === canonicalNumber(b);
@@ -154,7 +152,8 @@ export function fieldChanges(plan, conversions) {
 				await Promise.all(names.map(async name => {
 					try {
 						row[name] = await reads[name](keys, read);
-						for (const field of fields.values()) if (field.source === name && errors(valueAt(row, field), field.base).length)
+						const values = writer.project({ [name]: row[name] });
+						for (const field of fields.values()) if (field.source === name && errors(valueAt(values, field), field.base).length)
 							throw Error("Invalid source field");
 					} catch (error) {
 						if (input || !plan.reads[name].optional) throw error;
@@ -165,10 +164,10 @@ export function fieldChanges(plan, conversions) {
 			};
 			if (!input) {
 				const row = await load(Object.keys(reads));
-				const controls = [];
+				const controls = [], values = writer.project(row);
 				for (const field of fields.values()) {
 					if (!eligible(row, field)) continue;
-					const control = { ...field.control, value: valueAt(row, field) };
+					const control = { ...field.control, value: valueAt(values, field) };
 					if (field.options) {
 						const choices = await field.options(keys, read, row).catch(() => []);
 						if (!choices.length) continue;
@@ -182,7 +181,7 @@ export function fieldChanges(plan, conversions) {
 			if (!edit) return { invalid: true };
 			const { field, value } = edit, op = field.operation, before = await load(op.reads);
 			if (!eligible(before, field)) return { blocked: true };
-			const current = valueAt(before, field);
+			const current = valueAt(writer.project(before), field);
 			if (current !== input.was) return { result: "conflict" };
 			if (field.restrictCurrent && errors(current, field.value).length) return { blocked: true };
 			if (same(field, current, value)) return { result: "unchanged" };
@@ -197,17 +196,21 @@ export function fieldChanges(plan, conversions) {
 					link.apply(expected, related);
 				}
 			}
-			writer.apply(expected, { [input.field]: value });
-			if (field.mirror) stageValue(expected, field.mirror)[input.field] = value;
+			const edits = { [input.field]: value };
+			writer.apply(expected, edits);
 			if (op.draft?.some(name => !guards[name](expected))) return { blocked: true };
 			const request = writeRequest(op.request, { ...keys, ...argumentsFrom(expected, op) });
+			const mirrored = mirror && Object.hasOwn(plan.mirror.paths, input.field);
+			if (mirrored) mirror.apply(expected, edits);
 			return { request, async reconcile(status) {
 				if (!op.simple && status === 409) return { result: "conflict" };
 				if (status >= 400 && status < 500) return { result: "rejected", ...(!op.simple && { status }) };
 				try {
 					const after = field.normalize(await load(op.reads));
-					if (same(field, valueAt(after, field), value)) writer.apply(after, { [input.field]: value });
-					if (jsonEqual(after, expected)) return { result: "applied" };
+					const matches = same(field, valueAt(writer.project(after), field), value);
+					if (matches && (field.numeric || value === null)) writer.apply(after, edits);
+					if (matches && (!mirrored || jsonEqual(mirror.project(after)[input.field], value)) &&
+						jsonEqual(after, expected)) return { result: "applied" };
 					return { result: op.simple || status >= 200 && status < 300 ? "unconfirmed" : "uncertain" };
 				} catch { return { result: op.simple ? "unconfirmed" : "uncertain" }; }
 			} };
@@ -286,7 +289,11 @@ export function choiceList(spec, { allowRepeated = false } = {}) {
 		const result = [];
 		for (const row of rows) {
 			const item = spec.person ? stageValue(row, spec.person) : row;
-			if (!eligible(spec.checkRow ? { keys, row } : { keys, item }) || taken?.has(item.id) || spec.exclude && item.id === keys[spec.exclude]) continue;
+			if (!eligible(spec.checkRow ? { keys, row } : { keys, item })) {
+				if (spec.required) throw Error("Invalid choice row");
+				continue;
+			}
+			if (taken?.has(item.id) || spec.exclude && item.id === keys[spec.exclude]) continue;
 			result.push({ ...choice(item), ...project(row, spec.extra ?? {}) });
 		}
 		if (spec.fallback && result.length) {
@@ -296,6 +303,73 @@ export function choiceList(spec, { allowRepeated = false } = {}) {
 		if (!allowRepeated && new Set(result.map(item => item.id)).size !== result.length) throw Error("Ambiguous selection");
 		return result;
 	};
+}
+
+/** Bind local editor URLs and read-only projections. The host owns transport and credentials. */
+export function sessionQueries(plan, reads, { local, send, principal, denied }) {
+	const identity = predicate(plan.identity);
+	const valid = value => Number.isSafeInteger(value) && identity(value);
+	const routes = map(plan.routes, variants => async (...args) => {
+		const route = variants.find(({ index, value }) => index === undefined ||
+			(args[index] === undefined && value === false || args[index] === value));
+		if (!route) throw Error("Unknown editor variant");
+		if (route.index !== undefined) args.splice(route.index, 1);
+		const query = route.query && args.length > route.keys.length ? args.pop() : undefined;
+		if (args.length !== route.keys.length || !args.every((id, i) => valid(id) || id === 0 && route.keys[i] === route.implicit)
+			|| query != null && !valid(query))
+			throw Error("Invalid editor arguments");
+		const suffix = query == null ? "" : `?${route.query}=${query}`;
+		return local([route.path, ...args].join("/") + suffix, route.error);
+	});
+	const detail = plan.detail, accept = predicate(detail.accept), choices = choiceList(detail.options);
+	async function load(key) {
+		if (!valid(key)) throw Error(detail.message);
+		const { status, data } = await send(requestFor(reads[detail.read], key));
+		if (status !== 200 || !accept({ key, page: data })) throw Error(detail.message);
+		return data;
+	}
+	const pages = map(plan.pages, spec => async (page, size, signal) => {
+		const request = listRequestFor(reads[spec.read], { ...spec.parameters, page, size });
+		return (await send(request, { signal })).data;
+	});
+	const totals = map(plan.totals, spec => async signal => {
+		const read = reads[spec.read], user = principal();
+		const results = await Promise.all(spec.series.map(async ({ filter }) => {
+			if (filter && (!valid(user) || !Object.hasOwn(read.list.parameters, filter))) return "unavailable";
+			const parameters = filter ? { ...spec.parameters, [filter]: user } : spec.parameters;
+			try {
+				const { status, data } = await send(listRequestFor(read, parameters), { signal });
+				const total = status === 200 ? data?.[read.list.total] : null;
+				return Number.isSafeInteger(total) && total >= 0 ? total : denied({ status }) ? "denied" : "unavailable";
+			} catch (error) {
+				signal?.throwIfAborted();
+				return denied(error) ? "denied" : "unavailable";
+			}
+		}));
+		if (!results.some(Number.isInteger)) return { status: results.every(v => v === "denied") ? "denied" : "unavailable", text: "" };
+		return { status: results.every(Number.isInteger) ? "ok" : "partial",
+			text: spec.series.map(({ label }, i) => `${label}: ${results[i]}`).join("\n") };
+	});
+	return { ...routes, ...pages, ...totals,
+		[detail.count]: async key => stageValue(await load(key), detail.rows).length,
+		[detail.choices]: async key => choices({}, null, await load(key)) };
+}
+
+/** Bind a directory and its commands. The directory is projected only for an unselected target. */
+export function selectionCommands({ directory, ...plans }, conversions) {
+	const choices = choiceList(directory);
+	const strategies = new Map([["creation", selectableCreation], ["membership", membershipChange], ["state", stateChange]]);
+	return map(plans, plan => {
+		const run = strategies.get(plan.strategy)(plan, conversions);
+		const shape = decode(plan.input);
+		return { company: true, versioned: true, selectable: !!plan.target,
+			valid: input => !errors(input, shape).length && (!plan.member || input[plan.member] !== input[plan.target]),
+			async prepare(input, keys, read, digest) {
+				if (plan.target && input) keys = { ...keys, [plan.target]: input[plan.target] };
+				if (plan.target && !keys[plan.target]) return { [directory.result]: await choices(keys, read) };
+				return run(input, keys, read, digest);
+			} };
+	});
 }
 
 export function selectableCreation(plan, conversions) {

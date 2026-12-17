@@ -12,7 +12,7 @@ import { cleanValue, named } from "./stages.js";
 import { typed } from "./types.js";
 import { canonicalNumber, handleOf, isAbsent, jsonEqual } from "./values.js";
 import { handleKey } from "./vocabulary.js";
-import { loadWriter, restoreWire, writeBody } from "./writing.js";
+import { checkedProjection, documentPayload, loadWriter, predicate, restoreWire, writeBody } from "./writing.js";
 
 // -----------------------------------------------------------------------------
 //
@@ -148,6 +148,44 @@ async function bind(effects, programs, document) {
 	return records;
 }
 
+/** Require the typed source records and their wire spellings to agree on every snapshot.
+ * Keep the original document for replacement writes, including unmodelled siblings. */
+export function sourceReader(binding, records) {
+	if (!binding && !records) return;
+	const scopes = binding.scopes.filter(scope => Object.hasOwn(records, scope.type));
+	if (!scopes.length || scopes.length !== Object.keys(records).length) throw Error("Missing source scopes");
+	const program = loadBindingProgram({ ...binding, scopes });
+	const checks = Object.entries(records).map(([type, spec]) => {
+		const paths = binding.originals[type], numbers = new Set(spec.numbers);
+		return { type, ...spec, id: paths.Id.join("."), fields: Object.entries(paths).map(([member, steps]) =>
+			[member, steps.join("."), numbers.has(member)]), refs: Object.entries(spec.references ?? {}) };
+	});
+	return async document => {
+		const rows = await bind({}, [program], document);
+		if (!rows) throw Error("Incomplete source binding");
+		for (const { type, path, many, id, fields, refs, owner } of checks) {
+			const source = responseValue(document, path);
+			const parent = owner && handleOf(owner[2], responseValue(document, owner[1]));
+			for (const item of many ? source : [source]) {
+				const handle = handleOf(type, responseValue(item, id)), row = rows.get(handle);
+				if (row?.type !== type || !rows.delete(handle)) throw Error("Missing or ambiguous source identity");
+				if (owner && row.values[owner[0]]?.ref !== parent) throw Error("Mismatched source owner");
+				for (const [member, wire, numeric] of fields) {
+					const raw = responseValue(item, wire);
+					const expected = raw == null ? undefined : numeric ? canonicalNumber(String(raw)) : raw;
+					if (!jsonEqual(row.values[member], expected)) throw Error(`Unbound source field: ${type}.${member}`);
+				}
+				for (const [member, [wire, target]] of refs) {
+					const key = responseValue(item, wire);
+					if (row.values[member]?.ref !== (key == null ? undefined : handleOf(target, key)))
+						throw Error(`Unbound source reference: ${type}.${member}`);
+				}
+			}
+		}
+		if (rows.size) throw Error("Unexpected source records");
+	};
+}
+
 // -----------------------------------------------------------------------------
 //
 // OPERATIONS
@@ -200,18 +238,22 @@ export function relatedRows(plan) {
 
 /** Predict a complete ordered collection after a command on a checked source snapshot. */
 export function collectionOperations({ collection, record, key, owner, index, children, operations }) {
-	const responses = new Map();
-	for (const [name, op] of Object.entries(operations))
-		if (op.effect === "create") responses.set(name, decode(op.response));
+	const bound = Object.fromEntries(Object.entries(operations).map(([name, op]) => [name, {
+		...op, project: checkedProjection(op.arguments), check: predicate(op.wire), confirm: predicate(op.saved),
+		position: op.position && documentPayload(op.position), destination: op.destination && documentPayload(op.destination),
+		response: op.response && decode(op.response),
+	}]));
 	const empty = row => children.every(child => !row[child].length);
 	return {
 		empty,
-		plan(name, data, values) {
-			const op = operations[name], expected = structuredClone(data), rows = expected[collection];
+		plan(name, data, source) {
+			const op = bound[name], values = op.project(source), expected = structuredClone(data), rows = expected[collection];
 			const request = writeRequest(op.request, values);
+			if (!op.check({ values, request })) throw Error("Invalid collection request");
+			const confirm = saved => op.confirm({ expected, saved });
 			if (op.effect === "create") {
-				return { request, expected, created: true, bindCreated(result) {
-					if (errors(result, responses.get(name)).length || !empty(result)) return false;
+				return { request, expected, confirm, created: true, bindCreated(result) {
+					if (errors(result, op.response).length || !empty(result)) return false;
 					const added = result[record];
 					if (added[owner] !== values[owner] || added[index] !== rows.length ||
 						rows.some(row => row[record][key] === added[key])) return false;
@@ -224,17 +266,16 @@ export function collectionOperations({ collection, record, key, owner, index, ch
 			if (op.effect === "delete") {
 				if (rows.length <= op.minimum || !empty(target)) return { blocked: op.blocked };
 				rows.splice(rows.indexOf(target), 1);
-				rows.forEach((row, i) => { row[record][index] = i; });
+				rows.forEach((entry, value) => { entry[record] = op.position({ row: entry[record], value }); });
 			} else if (op.effect === "move") {
-				const { child, childKey, parentKey, member } = op;
+				const { child, childKey, member } = op;
 				const source = rows.find(row => row[child].some(link => link[childKey] === values[member]));
 				if (!source) return { blocked: op.blocked };
 				const [link] = source[child].splice(source[child].findIndex(item => item[childKey] === values[member]), 1);
-				link[parentKey] = target[record][key];
-				target[child].push(link);
+				target[child].push(op.destination({ row: link, value: target[record][key] }));
 				target[child].sort((a, b) => a[childKey] - b[childKey]);
 			} else throw Error("Unknown collection effect");
-			return { request, expected };
+			return { request, expected, confirm };
 		},
 	};
 }
